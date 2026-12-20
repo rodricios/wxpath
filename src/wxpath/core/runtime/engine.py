@@ -278,7 +278,11 @@ class WXPathEngine(HookedEngineBase):
         total_yielded = 0
         pbar = self._get_progress_bar(progress)
 
-        async with self.crawler as crawler:
+        self.seen_urls.clear()
+        async with self.crawler as crawler, contextlib.AsyncExitStack() as cleanup:
+            if pbar is not None:
+                cleanup.callback(pbar.close)
+
             async def submitter():
                 nonlocal pending_tasks
                 while True:
@@ -308,6 +312,13 @@ class WXPathEngine(HookedEngineBase):
 
             submit_task = asyncio.create_task(submitter())
 
+            async def stop_submitter() -> None:
+                submit_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await submit_task
+
+            cleanup.push_async_callback(stop_submitter)
+
             # Seed the pipeline with a dummy task
             seed_task = self._create_seed_task(bin_or_segs)
 
@@ -328,11 +339,6 @@ class WXPathEngine(HookedEngineBase):
             # If seed processing produced neither crawl work nor output,
             # terminate early instead of waiting forever on crawler results.
             if is_terminal():
-                submit_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await submit_task
-                if pbar is not None:
-                    pbar.close()
                 return
 
             # While looping asynchronous generators, you MUST make sure 
@@ -451,12 +457,6 @@ class WXPathEngine(HookedEngineBase):
                 if is_terminal():
                     break
 
-            submit_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await submit_task
-
-        if pbar is not None:
-            pbar.close()
 
     async def _process_pipeline(
         self,

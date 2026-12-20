@@ -101,6 +101,8 @@ class TestWXPathTUIActions:
         """Test copying expression to clipboard."""
         async with run_tui_app() as (app, pilot):
             editor = app.query_one("#expression-editor", TextArea)
+            # Copying text does not require starting a network worker.
+            app._skip_next_live_execution = True
             editor.text = "url('https://example.com')"
             await pilot.pause()
 

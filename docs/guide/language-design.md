@@ -182,7 +182,9 @@ counts toward `pages`. Without `pages`, the cap is 100 pages. Crawling stops
 when the control is absent, disabled, or a click leaves the page unchanged.
 The crawler streams extraction results from each page in order.
 With the default robots policy, it checks the seed site's `/robots.txt` using
-the site's scheme and port. A new main document supplies its own HTTP status
+the site's scheme and port. It also checks each directly requested main-frame
+navigation before fetching a clicked document. This policy does not filter
+subresources or redirect chains. A new main document supplies its own HTTP status
 and headers. Same-page JavaScript updates keep the current document's metadata.
 If a click navigates to an HTTP error page, pagination stops and keeps earlier
 rows. With `yield_errors=True`, the engine reports the failing page's URL and

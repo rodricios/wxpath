@@ -25,6 +25,7 @@ async def pages() -> AsyncIterator[tuple[str, list[str]]]:
         '/two': "<li>two</li><img src='/missing'>",
         '/start': "<li>one</li><a id='next' href='/failure'>Next</a>",
         '/failure': "<li>error page</li><a id='next' href='/two'>Next</a>",
+        '/link': "<li>one</li><a id='next' href='/blocked'>Next</a>",
         '/blocked': "<li>blocked</li>",
         '/dynamic': """<li>one</li><button id="next" onclick="
             document.querySelector('li').textContent='two';this.disabled=true">Next</button>""",
@@ -91,3 +92,13 @@ async def test_failed_navigation_preserves_prior_rows_and_reports_clicked_url(pa
 
 async def _collect(results):
     return [row async for row in results]
+
+
+@pytest.mark.asyncio
+async def test_robots_blocks_clicked_document_before_fetch(pages) -> None:
+    origin, paths = pages
+    first, error = await _run(origin + '/link')
+    assert first == 'one'
+    assert error['status'] == 403
+    assert error['url'] == origin + '/blocked'
+    assert '/blocked' not in paths
