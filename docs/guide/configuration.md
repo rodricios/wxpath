@@ -4,6 +4,17 @@
 
 wxpath provides hierarchical configuration through the `SETTINGS` object.
 
+## Timeouts and cancellation
+
+Set `Crawler(timeout=10)` to allow ten seconds per fetch attempt, excluding
+queue and throttle waits. With `yield_errors=True`, an asyncio timeout yields
+an error with reason `timeout`. Browser pagination uses per-navigation timeouts
+so a sequence of pages can take longer. A click can take up to ten seconds.
+
+For early exit, wrap the async generator from `engine.run(...)` in
+`contextlib.aclosing`. Cancellation propagates to the caller after worker
+cleanup. Reuse an engine sequentially, with one active run at a time.
+
 ## Settings Structure
 
 ```python

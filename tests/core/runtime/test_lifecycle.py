@@ -56,3 +56,60 @@ async def test_close_stops_submitter(site):
     assert await anext(stream) == 'alpha'
     await stream.aclose()
     assert not [t for t in asyncio.all_tasks() - before if 'submitter' in str(t.get_coro())]
+
+
+@pytest.mark.asyncio
+async def test_cancel_releases_workers_and_allows_reuse(site):
+    url, _ = site
+    started = asyncio.Event()
+    crawler = Crawler(concurrency=1, respect_robots=False)
+    fetch = crawler._fetch_one
+
+    async def hang(request):
+        started.set()
+        await asyncio.Event().wait()
+
+    crawler._fetch_one = hang
+    engine = WXPathEngine(crawler=crawler)
+    stream = engine.run(f"url('{url}')//li/text()", 0)
+    task = asyncio.create_task(anext(stream))
+    await asyncio.wait_for(started.wait(), 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not crawler._workers
+    assert crawler._session is None
+    crawler._fetch_one = fetch
+    assert [row async for row in engine.run(f"url('{url}')//li/text()", 0)] == ['alpha', 'beta']
+
+
+@pytest.mark.asyncio
+async def test_submission_failure_propagates_without_hanging(site, monkeypatch):
+    url, _ = site
+
+    def fail(request):
+        raise RuntimeError('cannot submit')
+
+    crawler = Crawler(respect_robots=False)
+    monkeypatch.setattr(crawler, 'submit', fail)
+    stream = WXPathEngine(crawler=crawler).run(f"url('{url}')", 0)
+    with pytest.raises(RuntimeError, match='cannot submit'):
+        await asyncio.wait_for(anext(stream), 2)
+    assert not crawler._workers
+
+
+@pytest.mark.asyncio
+async def test_timeout_is_terminal_and_releases_worker(site, monkeypatch):
+    url, _ = site
+    crawler = Crawler(concurrency=1, respect_robots=False, timeout=0.05)
+
+    async def hang(request):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(crawler, '_fetch_one', hang)
+    stream = WXPathEngine(crawler=crawler, yield_errors=True).run(f"url('{url}')", 0)
+    error = await asyncio.wait_for(anext(stream), 2)
+    assert error['reason'] == 'timeout'
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+    assert not crawler._workers

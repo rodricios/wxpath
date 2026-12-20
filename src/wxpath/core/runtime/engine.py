@@ -267,13 +267,10 @@ class WXPathEngine(HookedEngineBase):
         )
 
         inflight: dict[str, CrawlTask] = {}
-        pending_tasks = 0
         yield_errors = yield_errors if yield_errors is not None else self.yield_errors
         
         def is_terminal():
-            # NOTE: consider adopting state machine pattern for determining 
-            #       the current state of the engine.
-            return crawl_queue.empty() and pending_tasks <= 0
+            return crawl_queue.empty() and not inflight
 
         total_yielded = 0
         pbar = self._get_progress_bar(progress)
@@ -283,14 +280,9 @@ class WXPathEngine(HookedEngineBase):
             if pbar is not None:
                 cleanup.callback(pbar.close)
 
-            async def submitter():
-                nonlocal pending_tasks
-                while True:
-                    task = await crawl_queue.get()
-
-                    if task is None:
-                        break
-
+            def submit_pending() -> None:
+                while not crawl_queue.empty():
+                    task = crawl_queue.get_nowait()
                     if task.url in self.seen_urls or task.url in inflight:
                         crawl_queue.task_done()
                         continue
@@ -299,7 +291,6 @@ class WXPathEngine(HookedEngineBase):
                     self.seen_urls.add(task.url)
                     inflight[task.url] = task
 
-                    pending_tasks += 1
                     pagination = None
                     if task.segments and isinstance(task.segments[0], Paginate):
                         paginate = task.segments[0]
@@ -309,15 +300,6 @@ class WXPathEngine(HookedEngineBase):
                             pagination = Pagination(paginate.args[1].value)
                     crawler.submit(Request(task.url, max_retries=0, pagination=pagination))
                     crawl_queue.task_done()
-
-            submit_task = asyncio.create_task(submitter())
-
-            async def stop_submitter() -> None:
-                submit_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await submit_task
-
-            cleanup.push_async_callback(stop_submitter)
 
             # Seed the pipeline with a dummy task
             seed_task = self._create_seed_task(bin_or_segs)
@@ -341,9 +323,16 @@ class WXPathEngine(HookedEngineBase):
             if is_terminal():
                 return
 
-            # While looping asynchronous generators, you MUST make sure 
-            # to check terminal conditions before re-iteration.
-            async for resp in crawler:
+            responses = aiter(crawler)
+            while not is_terminal():
+                # Submission errors must reach the consumer before waiting for a response.
+                submit_pending()
+                if not inflight:
+                    break
+                try:
+                    resp = await anext(responses)
+                except StopAsyncIteration:
+                    break
                 if pbar is not None:
                     pbar.update(1)
                     pbar.refresh()
@@ -351,7 +340,6 @@ class WXPathEngine(HookedEngineBase):
                 task = inflight.get(resp.request.url)
                 if task is not None and resp.complete:
                     inflight.pop(resp.request.url, None)
-                    pending_tasks -= 1
 
                 if task is None:
                     log.warning(f"Got unexpected response from {resp.request.url}")
@@ -361,7 +349,7 @@ class WXPathEngine(HookedEngineBase):
                             "__type__": "error",
                             "url": resp.request.url,
                             "reason": "unexpected_response",
-                            "status": resp.body,
+                            "status": resp.status,
                             "body": resp.body
                         }
                         
@@ -381,7 +369,10 @@ class WXPathEngine(HookedEngineBase):
                         yield {
                             "__type__": "error",
                             "url": resp.request.url,
-                            "reason": "network_error",
+                            "reason": (
+                                "timeout" if isinstance(resp.error, asyncio.TimeoutError)
+                                else "network_error"
+                            ),
                             "exception": str(resp.error),
                             "status": resp.status,
                             "body": resp.body

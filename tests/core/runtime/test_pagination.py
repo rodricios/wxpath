@@ -238,3 +238,17 @@ def test_parse_paginate_rejects_invalid_options(option: str) -> None:
     expression = f"url('https://example.test')//wx:paginate(//li,{option})"
     with pytest.raises((SyntaxError, ValueError)):
         parse(expression)
+
+
+@pytest.mark.asyncio
+async def test_single_page_context_closes_on_navigation_error(monkeypatch):
+    crawler = FakePlaywrightCrawler(['unused'])
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError('navigation failed')
+
+    monkeypatch.setattr(crawler.page, 'goto', fail)
+    async with crawler:
+        with pytest.raises(RuntimeError, match='navigation failed'):
+            await crawler._fetch_one(Request('https://example.test/'))
+        assert crawler.context.closed

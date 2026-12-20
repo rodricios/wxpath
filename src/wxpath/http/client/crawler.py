@@ -272,7 +272,12 @@ class BaseCrawler(abc.ABC):
             
             start = time.monotonic()
             try:
-                resp = await self._fetch_one(req)
+                timeout = req.timeout if req.timeout is not None else self._timeout.total
+                if req.pagination is None and timeout:
+                    resp = await asyncio.wait_for(self._fetch_one(req), timeout)
+                else:
+                    # Each browser navigation has its own timeout.
+                    resp = await self._fetch_one(req)
                 
                 self.throttler.record_latency(host, resp.latency)
 
@@ -508,32 +513,32 @@ class PlaywrightCrawler(BaseCrawler):
             viewport={"width": 1280, "height": 720},
         )
 
-        page = await context.new_page()
-
-        request_start = time.monotonic()
-        response = await page.goto(req.url, wait_until="domcontentloaded")
-        # Wait for page to be stable before reading content
         try:
-            await page.wait_for_load_state("networkidle", timeout=5000)
-        except Exception:
-            # If networkidle times out, at least wait for load
-            await page.wait_for_load_state("load", timeout=5000)
-        
-        # Retry content() if page is still navigating
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                body = await page.content()
-                break
-            except Exception as e:
-                if "navigating" in str(e).lower() and attempt < max_retries - 1:
-                    await asyncio.sleep(0.1 * (attempt + 1))
-                    continue
-                raise
-        response_end = time.monotonic()
+            page = await context.new_page()
 
-        # cookies = await context.cookies()
-        await context.close()
+            request_start = time.monotonic()
+            response = await page.goto(req.url, wait_until="domcontentloaded")
+            # Wait for page to be stable before reading content
+            try:
+                await page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                # If networkidle times out, at least wait for load
+                await page.wait_for_load_state("load", timeout=5000)
+
+            # Retry content() if page is still navigating
+            max_retries = 3
+            for attempt in range(max_retries):
+                try:
+                    body = await page.content()
+                    break
+                except Exception as e:
+                    if "navigating" in str(e).lower() and attempt < max_retries - 1:
+                        await asyncio.sleep(0.1 * (attempt + 1))
+                        continue
+                    raise
+            response_end = time.monotonic()
+        finally:
+            await context.close()
 
         if actions is not None:
             actions.update_from_response(response)
@@ -587,6 +592,9 @@ class PlaywrightCrawler(BaseCrawler):
         start = time.monotonic()
         try:
             page = await context.new_page()
+            timeout = req.timeout if req.timeout is not None else self._timeout.total
+            if timeout and hasattr(page, "set_default_navigation_timeout"):
+                page.set_default_navigation_timeout(timeout * 1000)
             if self._robots_policy is not None:
                 async def check_navigation(route) -> None:
                     request = route.request
