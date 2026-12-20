@@ -22,20 +22,22 @@ class RobotsTxtPolicy:
 
     async def can_fetch(self, url: str, user_agent: str | None) -> bool:
         """Return whether the crawler is allowed to fetch `url`."""
-        host = urllib.parse.urlsplit(url).hostname
-        if not host:
+        parts = urllib.parse.urlsplit(url)
+        if not parts.hostname:
             return False
+        authority = parts.netloc.rsplit('@', 1)[-1].lower()
+        origin = f"{parts.scheme}://{authority}"
 
         # Due to multiple aiohttp workers running concurrently, we need to lock
         async with self._lock:
-            if host not in self._parsers:
-                self._parsers[host] = await self._fetch_robots_txt(host)
+            if origin not in self._parsers:
+                self._parsers[origin] = await self._fetch_robots_txt(origin)
 
-        return self._parsers[host].can_fetch(url, user_agent)
+        return self._parsers[origin].can_fetch(url, user_agent)
 
-    async def _fetch_robots_txt(self, host: str) -> "RobotsParserBase":
-        """Retrieve and parse the robots.txt for `host`, failing open on errors."""
-        url = f"http://{host}/robots.txt"
+    async def _fetch_robots_txt(self, origin: str) -> "RobotsParserBase":
+        """Retrieve and parse robots.txt for the requested origin, failing open on errors."""
+        url = f"{origin}/robots.txt"
         try:
             async with self._session.get(url) as response:
                 if response.status == 200:
@@ -53,7 +55,7 @@ class RobotsTxtPolicy:
                         return self._default_parser("")
         except Exception:
             # If robots.txt is unavailable, allow all requests (fail open)
-            log.debug(f"Failed to fetch robots.txt from {host}, allowing all requests")
+            log.debug(f"Failed to fetch robots.txt from {origin}, allowing all requests")
             if self._default_parser == UrllibRobotParser:
                 return self._default_parser([])
             else:

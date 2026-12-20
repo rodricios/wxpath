@@ -3,55 +3,90 @@
 from __future__ import annotations
 
 import asyncio
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import AsyncIterator
 
 import pytest
+import pytest_asyncio
+from aiohttp import web
 
 from wxpath.core.runtime.engine import WXPathEngine
 from wxpath.http.client.crawler import PlaywrightCrawler
 
 
-class PageHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        if self.path == '/one':
-            body = b"<html><body><li>one</li><a id='next' href='/two'>Next</a></body></html>"
-        elif self.path == '/two':
-            body = b'<html><body><li>two</li></body></html>'
-        else:
-            self.send_error(404)
-            return
-        self.send_response(200)
-        self.send_header('Content-Type', 'text/html')
-        self.send_header('Content-Length', str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args) -> None:
-        return None
-
-
-@pytest.mark.asyncio
-async def test_browser_click_pagination_against_local_pages() -> None:
+@pytest_asyncio.fixture
+async def pages() -> AsyncIterator[tuple[str, list[str]]]:
+    """Serve local documents and record requests made by Chromium and robots policy."""
     pytest.importorskip('playwright.async_api')
     pytest.importorskip('playwright_stealth')
 
-    server = ThreadingHTTPServer(('127.0.0.1', 0), PageHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    paths = []
+    documents = {
+        '/one': "<li>one</li><a id='next' href='/two'>Next</a>",
+        '/two': "<li>two</li><img src='/missing'>",
+        '/start': "<li>one</li><a id='next' href='/failure'>Next</a>",
+        '/failure': "<li>error page</li><a id='next' href='/two'>Next</a>",
+        '/blocked': "<li>blocked</li>",
+        '/dynamic': """<li>one</li><button id="next" onclick="
+            document.querySelector('li').textContent='two';this.disabled=true">Next</button>""",
+    }
+
+    async def handle(request: web.Request) -> web.Response:
+        paths.append(request.path)
+        if request.path == '/robots.txt':
+            return web.Response(text='User-agent: *\nDisallow: /blocked\n')
+        if request.path not in documents:
+            raise web.HTTPNotFound()
+        return web.Response(
+            text=f'<html><body>{documents[request.path]}</body></html>',
+            content_type='text/html',
+            status=500 if request.path == '/failure' else 200,
+        )
+
+    app = web.Application()
+    app.router.add_get('/{path}', handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
     try:
-        url = f'http://127.0.0.1:{server.server_port}/one'
-        expression = f"url('{url}')//wx:paginate(//li/text(),click=//a[@id='next'],pages=3)"
-        crawler = PlaywrightCrawler(concurrency=1, per_host=1, respect_robots=False)
-        engine = WXPathEngine(crawler=crawler)
-
-        rows = await asyncio.wait_for(_collect(engine.run(expression, max_depth=0)), timeout=30)
-
-        assert [str(row) for row in rows] == ['one', 'two']
+        await web.TCPSite(runner, '127.0.0.1', 0).start()
+        yield f'http://127.0.0.1:{runner.addresses[0][1]}', paths
     finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
+        await runner.cleanup()
+
+
+async def _run(url: str, **options) -> list:
+    expression = f"url('{url}')//wx:paginate(//li/text(),click=//*[@id='next'],pages=3)"
+    crawler = PlaywrightCrawler(concurrency=1, per_host=1, **options)
+    engine = WXPathEngine(crawler=crawler, yield_errors=True)
+    return await asyncio.wait_for(_collect(engine.run(expression, max_depth=0)), timeout=30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['/one', '/dynamic'])
+async def test_click_with_default_robots_policy(pages, path: str) -> None:
+    origin, paths = pages
+    rows = await _run(origin + path)
+    assert paths[0] == '/robots.txt'
+    assert rows == ['one', 'two']
+
+
+@pytest.mark.asyncio
+async def test_default_policy_blocks_disallowed_seed(pages) -> None:
+    origin, paths = pages
+    error, = await _run(origin + '/blocked')
+    assert error['status'] == 403
+    assert paths == ['/robots.txt']
+
+
+@pytest.mark.asyncio
+async def test_failed_navigation_preserves_prior_rows_and_reports_clicked_url(pages) -> None:
+    origin, paths = pages
+    first, error = await _run(origin + '/start', respect_robots=False)
+    assert first == 'one'
+    assert error['reason'] == 'bad_status'
+    assert error['status'] == 500
+    assert error['url'] == origin + '/failure'
+    assert '/two' not in paths
+    assert '/robots.txt' not in paths
 
 
 async def _collect(results):

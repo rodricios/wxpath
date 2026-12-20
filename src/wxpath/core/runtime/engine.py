@@ -386,12 +386,13 @@ class WXPathEngine(HookedEngineBase):
 
                 # NOTE: Consider allowing redirects
                 if resp.status not in self.allowed_response_codes or not resp.body:
-                    log.warning(f"Got non-200 response from {resp.request.url}")
+                    response_url = resp.page_url or resp.request.url
+                    log.warning(f"Got HTTP {resp.status} or empty response from {response_url}")
 
                     if yield_errors:
                         yield {
                             "__type__": "error",
-                            "url": resp.request.url,
+                            "url": response_url,
                             "reason": "bad_status",
                             "status": resp.status,
                             "body": resp.body

@@ -32,6 +32,7 @@ log = get_logger(__name__)
 
 if TYPE_CHECKING:
     from playwright.async_api import Playwright
+    from playwright.async_api import Response as BrowserResponse
 
 
 def _get_playwright_imports() -> tuple[Callable[[], Any], Any]:
@@ -336,47 +337,47 @@ class PlaywrightCrawler(BaseCrawler):
         self._playwright: Playwright | None = None
         self._browser = None
         self._cache_backend = None
+        self._session: aiohttp.ClientSession | None = None
+        self._workers: list[asyncio.Task] = []
 
         self._null_lock = nullcontext()
-
-        # Reflecting ClientSession's internal cookie jar
-        # self._cookie_jar = None
 
     async def __aenter__(self) -> "PlaywrightCrawler":
         """Start Playwright browser resources and worker tasks."""
         if self._async_playwright is None or self._stealth_cls is None:
             self._async_playwright, self._stealth_cls = _get_playwright_imports()
 
-        # if self.stealth and self._stealth_playwright is None:
-        #     self._stealth_playwright = await Stealth().use_async(async_playwright()).__aenter__()
-        #     breakpoint()
+        self._closed = False
+        try:
+            if self._playwright is None:
+                if self.stealth:
+                    self._playwright = await self._stealth_cls().use_async(
+                        self._async_playwright()
+                    ).__aenter__()
+                else:
+                    self._playwright = await self._async_playwright().start()
 
-        if self._playwright is None:
-            if self.stealth:
-                self._playwright = await self._stealth_cls().use_async(
-                    self._async_playwright()
-                ).__aenter__()
-            else:
-                self._playwright = await self._async_playwright().start()
+            if self._browser is None:
+                self._browser = await self._playwright.chromium.launch(headless=True)
 
-        if self._browser is None:
-            self._browser = await self._playwright.chromium.launch(headless=True)
+            if self.respect_robots:
+                self._session = aiohttp.ClientSession(
+                    headers={"User-Agent": self._headers["User-Agent"]},
+                    timeout=self._timeout,
+                    connector=aiohttp.TCPConnector(ssl=self._verify_ssl),
+                )
+                self._robots_policy = RobotsTxtPolicy(self._session)
 
-        # Note: Set robots policy after session is created
-        if self.respect_robots:
-            self._robots_policy = RobotsTxtPolicy(self._session)
+            if CACHE_SETTINGS.enabled and self._cache_backend is None:
+                self._cache_backend = get_cache_backend()
 
-        if CACHE_SETTINGS.enabled and self._cache_backend is None:
-            self._cache_backend = get_cache_backend()
-
-        # if self._cookie_jar is None:
-        #     # Reflecting ClientSession's internal cookie jar
-        #     self._cookie_jar = CookieJar(loop=asyncio.get_running_loop())
-
-        self._workers = [
-            asyncio.create_task(self._worker(), name=f"crawler-worker-{i}")
-            for i in range(self.concurrency)
-        ]   
+            self._workers = [
+                asyncio.create_task(self._worker(), name=f"crawler-worker-{i}")
+                for i in range(self.concurrency)
+            ]
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -387,6 +388,10 @@ class PlaywrightCrawler(BaseCrawler):
             worker.cancel()
         await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers = []
+
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
 
         if self._cache_backend is not None:
             close_fn = getattr(self._cache_backend, "close", None)
@@ -577,6 +582,13 @@ class PlaywrightCrawler(BaseCrawler):
             if navigation is None:
                 raise RuntimeError(f"No navigation response for {req.url}")
 
+            def track_document(response: "BrowserResponse") -> None:
+                """Keep the current document response across same-page updates."""
+                nonlocal navigation
+                if response.request.is_navigation_request() and response.frame == page.main_frame:
+                    navigation = response
+
+            page.on("response", track_document)
             for page_number in range(pagination.max_pages):
                 try:
                     await page.wait_for_load_state("networkidle", timeout=5000)
@@ -594,7 +606,7 @@ class PlaywrightCrawler(BaseCrawler):
                     response_end=time.monotonic(),
                     page_url=page_url,
                 )
-                if page_number + 1 == pagination.max_pages:
+                if result.status >= 400 or page_number + 1 == pagination.max_pages:
                     return result
 
                 next_control = page.locator(f"xpath={pagination.click_xpath}").first
@@ -604,10 +616,15 @@ class PlaywrightCrawler(BaseCrawler):
                     return result
 
                 result.complete = False
+                # Retrying the seed after a streamed page would duplicate its rows.
+                req.dont_retry = True
                 await self._results.put(result)
 
                 previous_dom = await page.evaluate("document.documentElement.outerHTML")
+                previous_navigation = navigation
                 await next_control.click(timeout=10000)
+                if navigation is not previous_navigation and navigation.status >= 400:
+                    continue
                 try:
                     await page.wait_for_function(
                         "previous => document.documentElement.outerHTML !== previous",

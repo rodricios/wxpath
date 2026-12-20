@@ -11,6 +11,7 @@ import pytest
 from wxpath.core.parser import Click, Pages, Paginate, Xpath, parse
 from wxpath.core.runtime.engine import WXPathEngine
 from wxpath.http.client.crawler import Crawler, PlaywrightCrawler
+from wxpath.http.client.request import Pagination, Request
 from wxpath.http.policy.throttler import ImpoliteThrottle
 
 
@@ -32,6 +33,8 @@ class FakeControl:
         if self.page.fail_click:
             raise RuntimeError('browser click failed')
         self.page.index += 1
+        for response in self.page.responses:
+            self.page.on_response(response)
 
 
 class FakePage:
@@ -40,6 +43,12 @@ class FakePage:
         self.index = 0
         self.fail_click = False
         self.clicked_xpath: list[str] = []
+        self.responses = []
+        self.main_frame = object()
+
+    def on(self, event: str, callback) -> None:
+        assert event == 'response'
+        self.on_response = callback
 
     @property
     def url(self) -> str:
@@ -151,6 +160,34 @@ async def test_paginate_streams_once_per_page(
     assert rows == expected
     assert crawler.context.closed
     assert all(xpath == "xpath=//a[@id='next']" for xpath in crawler.page.clicked_xpath)
+
+
+@pytest.mark.asyncio
+async def test_clicked_document_supplies_status_and_headers(monkeypatch: pytest.MonkeyPatch):
+    """Only main-frame navigation should replace the document metadata."""
+    _install_fake_playwright(monkeypatch)
+    crawler = FakePlaywrightCrawler(['first', 'second', 'unexpected'])
+    page = crawler.page
+    page.responses = [
+        SimpleNamespace(
+            request=SimpleNamespace(is_navigation_request=lambda nav=nav: nav),
+            frame=frame, status=status, headers={'x-status': str(status)},
+        )
+        for nav, frame, status in [
+            (True, page.main_frame, 503),
+            (True, object(), 404),
+            (False, page.main_frame, 200),
+        ]
+    ]
+    request = Request(page.url, pagination=Pagination('//a', 3))
+    async with crawler:
+        result = await crawler._fetch_or_throttle_or_retry(request)
+        assert result.complete
+        assert result.status == 503
+        assert result.headers == {'x-status': '503'}
+        assert page.index == 1
+        assert crawler._results.get_nowait().body == 'first'
+        assert crawler._pending.empty()
 
 
 @pytest.mark.asyncio

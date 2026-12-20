@@ -463,6 +463,29 @@ async def test_playwright_cache_silhouette_includes_request_headers():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("respect_robots", [True, False])
+async def test_playwright_owns_robots_session_only_when_enabled(respect_robots: bool):
+    """Verify session lifecycle without installing a browser."""
+    crawler = PlaywrightCrawler(concurrency=1, respect_robots=respect_robots)
+    crawler._async_playwright = AsyncMock()
+    crawler._stealth_cls = object
+    crawler._playwright = SimpleNamespace(stop=AsyncMock())
+    crawler._browser = SimpleNamespace(close=AsyncMock())
+    async with crawler:
+        session = crawler._session
+        if respect_robots:
+            assert session is not None and not session.closed
+            assert crawler._robots_policy is not None
+        else:
+            assert session is None
+            assert crawler._robots_policy is None
+
+    assert session is None or session.closed
+    assert crawler._session is None
+    assert crawler._robots_policy is None
+
+
+@pytest.mark.asyncio
 async def test_playwright_aexit_cancels_workers_and_closes_resources():
     """Playwright crawler shutdown should close workers and managed resources."""
     crawler = PlaywrightCrawler(concurrency=1, respect_robots=False)
