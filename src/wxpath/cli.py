@@ -6,6 +6,7 @@ from wxpath.core import parser as wxpath_parser
 from wxpath.core.runtime.engine import WXPathEngine, wxpath_async_blocking_iter
 from wxpath.hooks import builtin, registry
 from wxpath.http.client.crawler import Crawler
+from wxpath.limits import CrawlLimits
 from wxpath.settings import SETTINGS
 from wxpath.util.serialize import simplify
 
@@ -71,7 +72,24 @@ def main():
         default="cache.db"
     )
 
+    arg_parser.add_argument("--max-requests", type=int, help="Maximum URL and click attempts")
+    arg_parser.add_argument("--max-results", type=int, help="Maximum data rows")
+    arg_parser.add_argument("--max-duration", type=float, help="Crawl deadline in seconds")
+    arg_parser.add_argument("--max-pending", type=int, help="Maximum outstanding URL requests")
+    arg_parser.add_argument("--max-response-bytes", type=int, help="Maximum decoded body size")
+    arg_parser.add_argument("--allow-domain", action="append", help="Exact host, repeatable")
     args = arg_parser.parse_args()
+    try:
+        limits = CrawlLimits(
+            max_requests=args.max_requests,
+            max_results=args.max_results,
+            max_duration=args.max_duration,
+            max_pending=args.max_pending,
+            max_response_bytes=args.max_response_bytes,
+            allowed_domains=frozenset(args.allow_domain) if args.allow_domain else None,
+        )
+    except ValueError as exc:
+        arg_parser.error(str(exc))
 
     if args.debug:
         from wxpath import configure_logging
@@ -120,7 +138,7 @@ def main():
         verify_ssl=not args.insecure,
         headers=custom_headers
     )
-    engine = WXPathEngine(crawler=crawler)
+    engine = WXPathEngine(crawler=crawler, limits=limits)
 
     try:
         for r in wxpath_async_blocking_iter(
@@ -135,7 +153,7 @@ def main():
 
     if args.verbose:
         print("Done. Printing crawl stats")
-        print(crawler._stats)
+        print(engine.stats)
     sys.exit(0)
 
 

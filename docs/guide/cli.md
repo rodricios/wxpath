@@ -12,6 +12,18 @@ wxpath "url('https://quotes.toscrape.com')//a/@href"
 
 Output is streamed as newline-delimited JSON (NDJSON).
 
+## Bounded crawls
+
+```bash
+wxpath "url('https://example.org/')///url(//a/@href)//title/text()" \
+  --max-requests 30 --max-pending 4 --max-results 20 --max-duration 15 \
+  --max-response-bytes 2000000 --allow-domain example.org
+```
+
+Repeat `--allow-domain` for more hosts. Use `--verbose` to inspect the
+final run statistics. See [crawl budgets](configuration.md#crawl-budgets-and-run-statistics)
+for accounting and limitations.
+
 ## Options
 
 | Option | Description | Default |

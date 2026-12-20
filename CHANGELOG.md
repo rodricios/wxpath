@@ -1,5 +1,10 @@
 ## Unreleased
 
+## 0.8.0
+- Add optional limits on requests, rows, time, pending work, body size and hosts.
+- Expose per-run statistics and stop reasons. Bound the worker response queue.
+- Support the same crawl limits in the CLI.
+
 ## 0.7.2
 - Propagate submission failures immediately and release workers on cancellation.
 - Enforce single-fetch timeouts and close browser contexts when navigation fails.

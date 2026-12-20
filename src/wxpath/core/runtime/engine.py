@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import inspect
+import time
 from collections import deque
 from typing import Any, AsyncGenerator, Iterable, Iterator
 
@@ -26,6 +27,7 @@ from wxpath.core.runtime.progress import ProgressBarInterface
 from wxpath.hooks.registry import FetchContext, get_hooks
 from wxpath.http.client.crawler import Crawler, PlaywrightCrawler
 from wxpath.http.client.request import Pagination, Request
+from wxpath.limits import CrawlLimits, ResponseTooLarge, RunStats
 from wxpath.util.logging import get_logger
 
 log = get_logger(__name__)
@@ -155,8 +157,11 @@ class WXPathEngine(HookedEngineBase):
             allow_redirects: bool = True,
             yield_errors: bool = False,
             strategy: CrawlStrategy = CrawlStrategy.BFS,
+            limits: CrawlLimits | None = None,
         ):
-        # NOTE: Will grow unbounded in large crawls. Consider a LRU cache, or bloom filter.
+        self.limits = limits or CrawlLimits()
+        self.stats = RunStats()
+        self._running = False
         self.seen_urls: set[str] = set()
         self.crawler = crawler or Crawler(
             concurrency=concurrency, 
@@ -193,6 +198,62 @@ class WXPathEngine(HookedEngineBase):
         return max_depth
 
     async def run(
+        self,
+        expression: str | Segments | Binary | Xpath,
+        max_depth: int,
+        progress: bool | ProgressBarInterface = False,
+        yield_errors: bool | None = None,
+    ) -> AsyncGenerator[Any, None]:
+        """Stream one independent crawl, closing workers when any budget expires."""
+        if self._running:
+            raise RuntimeError("This engine already has an active crawl")
+        self._running = True
+        self.stats = stats = RunStats()
+        self.seen_urls.clear()
+        start = time.monotonic()
+        duration = self.limits.max_duration
+        stream = self._execute(expression, max_depth, progress, yield_errors)
+        try:
+            async with contextlib.aclosing(stream):
+                while True:
+                    try:
+                        if duration is None:
+                            row = await anext(stream)
+                        else:
+                            remaining = duration - (time.monotonic() - start)
+                            if remaining <= 0:
+                                stats.stop_reason = "max_duration"
+                                break
+                            row = await asyncio.wait_for(anext(stream), remaining)
+                    except StopAsyncIteration:
+                        stats.stop_reason = stats.stop_reason or "exhausted"
+                        break
+                    except asyncio.TimeoutError:
+                        if duration is None or time.monotonic() - start < duration:
+                            raise
+                        stats.stop_reason = "max_duration"
+                        break
+                    if isinstance(row, dict) and row.get("__type__") == "error":
+                        yield row
+                        continue
+                    stats.results += 1
+                    if stats.results == self.limits.max_results:
+                        stats.stop_reason = "max_results"
+                        await stream.aclose()
+                        yield row
+                        break
+                    yield row
+        except (GeneratorExit, asyncio.CancelledError):
+            stats.stop_reason = stats.stop_reason or "cancelled"
+            raise
+        except Exception:
+            stats.stop_reason = "error"
+            raise
+        finally:
+            stats.elapsed = time.monotonic() - start
+            self._running = False
+
+    async def _execute(
             self, 
             expression: str | Segments | Binary | Xpath, 
             max_depth: int, 
@@ -275,20 +336,20 @@ class WXPathEngine(HookedEngineBase):
         total_yielded = 0
         pbar = self._get_progress_bar(progress)
 
-        self.seen_urls.clear()
         async with self.crawler as crawler, contextlib.AsyncExitStack() as cleanup:
             if pbar is not None:
                 cleanup.callback(pbar.close)
 
             def submit_pending() -> None:
                 while not crawl_queue.empty():
+                    if len(inflight) == self.limits.max_pending:
+                        break
                     task = crawl_queue.get_nowait()
-                    if task.url in self.seen_urls or task.url in inflight:
-                        crawl_queue.task_done()
+                    crawl_queue.task_done()
+                    if self.stats.requests == self.limits.max_requests:
+                        self.stats.stop_reason = "max_requests"
                         continue
-
-                    # Mark URL as seen immediately
-                    self.seen_urls.add(task.url)
+                    self.stats.requests += 1
                     inflight[task.url] = task
 
                     pagination = None
@@ -298,8 +359,11 @@ class WXPathEngine(HookedEngineBase):
                             pagination = Pagination(paginate.args[1].value, paginate.args[2].value)
                         else:
                             pagination = Pagination(paginate.args[1].value)
-                    crawler.submit(Request(task.url, max_retries=0, pagination=pagination))
-                    crawl_queue.task_done()
+                    self.stats.peak_pending = max(self.stats.peak_pending, len(inflight))
+                    crawler.submit(Request(
+                        task.url, max_retries=0, pagination=pagination,
+                        meta={"limits": self.limits, "stats": self.stats},
+                    ))
 
             # Seed the pipeline with a dummy task
             seed_task = self._create_seed_task(bin_or_segs)
@@ -337,11 +401,14 @@ class WXPathEngine(HookedEngineBase):
                     pbar.update(1)
                     pbar.refresh()
 
+                if not resp.terminal:
+                    self.stats.responses += 1
                 task = inflight.get(resp.request.url)
                 if task is not None and resp.complete:
                     inflight.pop(resp.request.url, None)
 
                 if task is None:
+                    self.stats.errors += 1
                     log.warning(f"Got unexpected response from {resp.request.url}")
 
                     if yield_errors:
@@ -362,17 +429,27 @@ class WXPathEngine(HookedEngineBase):
                         break
                     continue
 
+                byte_limit = self.limits.max_response_bytes
+                if byte_limit and not resp.error:
+                    data = resp.body.encode() if isinstance(resp.body, str) else resp.body
+                    if data and len(data) > byte_limit:
+                        resp.error = ResponseTooLarge("Response exceeds max_response_bytes")
+                        resp.body = b""
+
                 if resp.error:
+                    self.stats.errors += 1
                     log.warning(f"Got error from {resp.request.url}: {resp.error}")
 
                     if yield_errors:
+                        reason = "network_error"
+                        if isinstance(resp.error, ResponseTooLarge):
+                            reason = "response_too_large"
+                        elif isinstance(resp.error, asyncio.TimeoutError):
+                            reason = "timeout"
                         yield {
                             "__type__": "error",
-                            "url": resp.request.url,
-                            "reason": (
-                                "timeout" if isinstance(resp.error, asyncio.TimeoutError)
-                                else "network_error"
-                            ),
+                            "url": resp.page_url or resp.request.url,
+                            "reason": reason,
                             "exception": str(resp.error),
                             "status": resp.status,
                             "body": resp.body
@@ -383,6 +460,7 @@ class WXPathEngine(HookedEngineBase):
 
                 # NOTE: Consider allowing redirects
                 if resp.status not in self.allowed_response_codes or not resp.body:
+                    self.stats.errors += 1
                     response_url = resp.page_url or resp.request.url
                     log.warning(f"Got HTTP {resp.status} or empty response from {response_url}")
 
@@ -498,9 +576,15 @@ class WXPathEngine(HookedEngineBase):
 
                 elif isinstance(intent, CrawlIntent):
                     next_depth = task.depth + 1
-                    # if intent.url not in self.seen_urls and next_depth <= max_depth:
                     if next_depth <= max_depth and intent.url not in self.seen_urls:
-                        # self.seen_urls.add(intent.url)
+                        if not self.limits.allows(intent.url):
+                            self.stats.skipped_domains += 1
+                            continue
+                        cap = self.limits.max_requests
+                        if cap and len(self.seen_urls) >= cap:
+                            self.stats.stop_reason = "max_requests"
+                            continue
+                        self.seen_urls.add(intent.url)
                         log.debug(f"Depth: {next_depth}; Enqueuing {intent.url}")
                         
                         crawl_queue.put_nowait(
