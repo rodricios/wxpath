@@ -25,6 +25,7 @@ from wxpath.http.policy.retry import RetryPolicy
 from wxpath.http.policy.robots import RobotsTxtPolicy
 from wxpath.http.policy.throttler import AbstractThrottler, AutoThrottler
 from wxpath.http.stats import CrawlerStats, build_trace_config
+from wxpath.limits import CrawlLimits, ResponseTooLarge
 from wxpath.settings import CACHE_SETTINGS, CRAWLER_SETTINGS, AttrDict
 from wxpath.util.logging import get_logger
 
@@ -159,7 +160,7 @@ class BaseCrawler(abc.ABC):
 
         #### INTERNAL COMMUNICATION CHANNELS ####
         self._pending: asyncio.Queue[Request] = asyncio.Queue()
-        self._results: asyncio.Queue[Response] = asyncio.Queue()
+        self._results: asyncio.Queue[Response] = asyncio.Queue(maxsize=self.concurrency)
         #### END INTERNAL COMMUNICATION CHANNELS ####
 
         self.retry_policy = retry_policy or RetryPolicy()
@@ -184,7 +185,7 @@ class BaseCrawler(abc.ABC):
         if self._closed:
             # Previous queues may still contain abandoned results or belong to another loop.
             self._pending = asyncio.Queue()
-            self._results = asyncio.Queue()
+            self._results = asyncio.Queue(maxsize=self.concurrency)
             self._sem_global = asyncio.Semaphore(self.concurrency)
             self._sem_host.clear()
             self._closed = False
@@ -472,6 +473,43 @@ class PlaywrightCrawler(BaseCrawler):
             history=[],
         )
 
+    async def _guard_page(self, page, req: Request) -> None:
+        """Apply the crawl policy to document requests before browser navigation."""
+        limits = req.meta.get("limits", CrawlLimits())
+        restrict = limits.allowed_domains is not None
+        if not restrict and (self._robots_policy is None or req.pagination is None):
+            return
+
+        async def check_navigation(route) -> None:
+            request = route.request
+            if request.is_navigation_request() and request.frame == page.main_frame:
+                if not limits.allows(request.url):
+                    req.meta["stats"].skipped_domains += 1
+                    await route.fulfill(status=403, body="Outside allowed_domains",
+                                        content_type="text/plain")
+                    return
+                if self._robots_policy and not await self._robots_policy.can_fetch(
+                    request.url, self._headers.get("User-Agent")
+                ):
+                    await route.fulfill(status=403, body="Disallowed by robots.txt",
+                                        content_type="text/plain")
+                    return
+                if restrict:
+                    # Browser routes cannot inspect later hops in an automatic redirect.
+                    response = await route.fetch(max_redirects=0)
+                    try:
+                        if 300 <= response.status < 400:
+                            await route.fulfill(status=403, body="Redirect outside crawl policy",
+                                                content_type="text/plain")
+                        else:
+                            await route.fulfill(response=response)
+                    finally:
+                        await response.dispose()
+                    return
+            await route.continue_()
+
+        await page.route("**/*", check_navigation)
+
     async def _fetch_one(self, req: Request) -> Response | None:
         """Return cached response or fetch a single request"""
 
@@ -515,6 +553,7 @@ class PlaywrightCrawler(BaseCrawler):
 
         try:
             page = await context.new_page()
+            await self._guard_page(page, req)
 
             request_start = time.monotonic()
             response = await page.goto(req.url, wait_until="domcontentloaded")
@@ -595,19 +634,9 @@ class PlaywrightCrawler(BaseCrawler):
             timeout = req.timeout if req.timeout is not None else self._timeout.total
             if timeout and hasattr(page, "set_default_navigation_timeout"):
                 page.set_default_navigation_timeout(timeout * 1000)
-            if self._robots_policy is not None:
-                async def check_navigation(route) -> None:
-                    request = route.request
-                    if request.is_navigation_request() and request.frame == page.main_frame:
-                        if not await self._robots_policy.can_fetch(
-                            request.url, self._headers.get("User-Agent")
-                        ):
-                            await route.fulfill(status=403, body="Disallowed by robots.txt",
-                                                content_type="text/plain")
-                            return
-                    await route.continue_()
-
-                await page.route("**/*", check_navigation)
+            await self._guard_page(page, req)
+            limits = req.meta.get("limits", CrawlLimits())
+            stats = req.meta.get("stats")
 
             navigation = await page.goto(req.url, wait_until="domcontentloaded")
             if navigation is None:
@@ -645,6 +674,14 @@ class PlaywrightCrawler(BaseCrawler):
                     return result
                 if not await next_control.is_enabled():
                     return result
+
+                if limits.max_response_bytes and len(body.encode()) > limits.max_response_bytes:
+                    return result
+                if stats is not None:
+                    if stats.requests == limits.max_requests:
+                        stats.stop_reason = "max_requests"
+                        return result
+                    stats.requests += 1
 
                 result.complete = False
                 # Retrying the seed after a streamed page would duplicate its rows.
@@ -828,8 +865,10 @@ class Crawler(BaseCrawler):
     
     async def _fetch_one(self, req: Request) -> Response | None:
         start = time.monotonic()
+        limits = req.meta.get("limits", CrawlLimits())
         async with self._session.get(
             req.url,
+            allow_redirects=limits.allowed_domains is None,
             headers=self._headers | req.headers,
             proxy=self._proxy_for(req.url),
             timeout=req.timeout or self._timeout,
@@ -843,9 +882,21 @@ class Crawler(BaseCrawler):
             else:
                 log.info("[CACHE MISS]", extra={"req.url": req.url, "resp.url": resp.url})
 
-            body = await resp.read()
+            if limits.allowed_domains is not None and 300 <= resp.status < 400:
+                return Response(req, 403, b"", request_start=start, response_end=time.monotonic())
 
-            return Response(req, resp.status, body, 
+            cap = limits.max_response_bytes
+            if cap and not from_cache:
+                chunks = bytearray()
+                async for chunk in resp.content.iter_chunked(min(cap + 1, 65536)):
+                    if len(chunks) + len(chunk) > cap:
+                        raise ResponseTooLarge("Response exceeds max_response_bytes")
+                    chunks.extend(chunk)
+                body = bytes(chunks)
+            else:
+                body = await resp.read()
+
+            return Response(req, resp.status, body,
                             headers=resp.headers,
                             request_start=start, 
                             response_end=time.monotonic())
@@ -859,6 +910,8 @@ class FlareSolverrCrawler(Crawler):
 
     async def _fetch_one(self, req):
         """Override the fetch method to send requests via FlareSolverr API."""
+        if req.meta.get("limits", CrawlLimits()).allowed_domains is not None:
+            raise ValueError("FlareSolverr cannot enforce allowed_domains")
         # Prepare the FlareSolverr payload
         payload = {
             "cmd": "request.get",

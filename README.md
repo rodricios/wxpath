@@ -57,6 +57,9 @@ For JavaScript pages, install `pip install "wxpath[playwright]"` and run
 `python -m playwright install chromium`. See the [browser pagination guide](docs/guide/language-design.md#browser-click-pagination)
 for a complete example with `PlaywrightCrawler`.
 
+For broad crawls, combine a page budget with a concurrency limit.
+See [crawl budgets and statistics](docs/guide/configuration.md#crawl-budgets-and-run-statistics).
+
 ## Why wxpath?
 
 Most web scrapers force you to write crawl control flow first, and extraction second.

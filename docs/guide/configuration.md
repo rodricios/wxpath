@@ -4,6 +4,44 @@
 
 wxpath provides hierarchical configuration through the `SETTINGS` object.
 
+## Crawl budgets and run statistics
+
+```python
+from wxpath import CrawlLimits, wxpath_async_blocking_iter
+from wxpath.core import WXPathEngine
+
+limits = CrawlLimits(
+    max_requests=50, max_pending=4, max_results=100, max_duration=30,
+    max_response_bytes=2_000_000, allowed_domains=frozenset({"example.org"}),
+)
+engine = WXPathEngine(limits=limits)
+for title in wxpath_async_blocking_iter(
+    "url('https://example.org/')///url(//a/@href)//title/text()", engine=engine
+):
+    print(title)
+print(engine.stats)
+```
+
+All limits default to `None`. Use positive integers for counts and bytes.
+Each run resets `engine.stats`. Read it after the generator closes.
+
+| Limit | What it controls |
+| --- | --- |
+| `max_requests` | Submitted URLs including the seed, plus attempted pagination clicks. Excludes robots lookups, browser resources and redirect hops. |
+| `max_pending` | Submitted URL requests awaiting completion. The remaining discovered links wait for capacity. Combine with `max_requests` to bound the visited set and queued URLs. |
+| `max_results` | Data rows delivered to the caller. Error records do not count. |
+| `max_duration` | Wall time in seconds checked while consuming the stream. Synchronous XPath work and cleanup may extend past the deadline. Explicitly close an abandoned stream. |
+| `max_response_bytes` | Decoded bytes per HTTP body or UTF-8 bytes per browser snapshot. Uncached HTTP reads stop early. Cached and rendered content can already be in memory. Oversized pages produce `response_too_large` when errors are enabled. |
+| `allowed_domains` | Exact HTTP or HTTPS host names, independent of port. The built-in HTTP and browser clients reject automatic document redirects with this option. FlareSolverr cannot enforce it and rejects restricted runs. |
+
+The host list scopes crawled documents. Browser subresources, scripts, robots
+requests and custom transports need their own network controls.
+
+`RunStats` reports requests, responses, results, response errors, skipped
+domains, peak pending requests, elapsed seconds and a stop reason. A request
+budget stops new work while submitted pages finish. A row or time limit
+closes the stream. Other reasons include `exhausted`, `cancelled` and `error`.
+
 ## Timeouts and cancellation
 
 Set `Crawler(timeout=10)` to allow ten seconds per fetch attempt, excluding

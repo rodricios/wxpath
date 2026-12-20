@@ -6,6 +6,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
+from wxpath import CrawlLimits
 from wxpath.core.runtime.engine import WXPathEngine
 from wxpath.http.client.crawler import Crawler
 
@@ -16,10 +17,13 @@ async def site():
 
     async def handle(request: web.Request) -> web.Response:
         requests.append(request)
+        if request.path == '/redirect':
+            raise web.HTTPFound('/')
         return web.Response(text='<li>alpha</li><li>beta</li>', content_type='text/html')
 
     app = web.Application()
     app.router.add_get('/', handle)
+    app.router.add_get('/redirect', handle)
     runner = web.AppRunner(app)
     await runner.setup()
     try:
@@ -113,3 +117,29 @@ async def test_timeout_is_terminal_and_releases_worker(site, monkeypatch):
     with pytest.raises(StopAsyncIteration):
         await anext(stream)
     assert not crawler._workers
+
+
+@pytest.mark.asyncio
+async def test_reject_oversize_http_response(site):
+    url, _ = site
+    engine = WXPathEngine(
+        crawler=Crawler(respect_robots=False),
+        limits=CrawlLimits(max_response_bytes=5),
+        yield_errors=True,
+    )
+    error, = [row async for row in engine.run(f"url('{url}')//li/text()", 0)]
+    assert error['reason'] == 'response_too_large'
+    assert engine.stats.errors == 1
+
+
+@pytest.mark.asyncio
+async def test_domain_filter_stops_automatic_redirect(site):
+    url, requests = site
+    engine = WXPathEngine(
+        crawler=Crawler(respect_robots=False),
+        limits=CrawlLimits(allowed_domains={'127.0.0.1'}),
+        yield_errors=True,
+    )
+    error, = [row async for row in engine.run(f"url('{url}redirect')", 0)]
+    assert error['status'] == 403
+    assert [r.path for r in requests] == ['/redirect']
