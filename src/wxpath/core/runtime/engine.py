@@ -3,7 +3,7 @@ import contextlib
 import inspect
 import time
 from collections import deque
-from typing import Any, AsyncGenerator, Iterable, Iterator
+from typing import Any, AsyncGenerator, Callable, Iterable, Iterator
 
 from lxml.html import HtmlElement
 from tqdm import tqdm
@@ -16,21 +16,26 @@ from wxpath.core.models import (
     CrawlStrategy,
     CrawlTask,
     DataIntent,
-    ExtractIntent,
-    InfiniteCrawlIntent,
     ProcessIntent,
 )
 from wxpath.core.ops import get_operator
-from wxpath.core.parser import Binary, Click, Pages, Paginate, Segment, Segments, Url, Xpath
+from wxpath.core.parser import Binary, Click, Pages, Paginate, Segments, Url, Xpath
 from wxpath.core.runtime.helpers import parse_html
 from wxpath.core.runtime.progress import ProgressBarInterface
 from wxpath.hooks.registry import FetchContext, get_hooks
 from wxpath.http.client.crawler import Crawler, PlaywrightCrawler
 from wxpath.http.client.request import Pagination, Request
+from wxpath.http.client.response import Response
 from wxpath.limits import CrawlLimits, ResponseTooLarge, RunStats
 from wxpath.util.logging import get_logger
 
 log = get_logger(__name__)
+
+
+async def _call_hook(method: Callable, *args: Any) -> Any:
+    if inspect.iscoroutinefunction(method):
+        return await method(*args)
+    return method(*args)
 
 
 class HookedEngineBase:
@@ -50,17 +55,10 @@ class HookedEngineBase:
             The transformed body, or `None` if any hook chooses to drop it.
         """
         for hook in get_hooks():
-            hook_method = getattr(hook, "post_fetch", lambda _, b: b)
-            if inspect.iscoroutinefunction(hook_method):
-                body = await hook_method(
-                    FetchContext(task.url, task.backlink, task.depth, task.segments), 
-                    body
-                )
-            else:
-                body = hook_method(
-                    FetchContext(task.url, task.backlink, task.depth, task.segments), 
-                    body
-                )
+            method = getattr(hook, "post_fetch", None)
+            if method is not None:
+                ctx = FetchContext(task.url, task.backlink, task.depth, task.segments)
+                body = await _call_hook(method, ctx, body)
             if not body:
                 log.debug(f"hook {type(hook).__name__} dropped {task.url}")
                 break
@@ -79,27 +77,10 @@ class HookedEngineBase:
             The transformed element, or `None` if a hook drops the branch.
         """
         for hook in get_hooks():
-            hook_method = getattr(hook, "post_parse", lambda _, e: e)
-            if inspect.iscoroutinefunction(hook_method):
-                elem = await hook_method(
-                    FetchContext(
-                        url=task.url, 
-                        backlink=task.backlink, 
-                        depth=task.depth, 
-                        segments=task.segments
-                    ),
-                    elem,
-                )
-            else:
-                elem = hook_method(
-                    FetchContext(
-                        url=task.url, 
-                        backlink=task.backlink, 
-                        depth=task.depth, 
-                        segments=task.segments
-                    ),
-                    elem,
-                )
+            method = getattr(hook, "post_parse", None)
+            if method is not None:
+                ctx = FetchContext(task.url, task.backlink, task.depth, task.segments)
+                elem = await _call_hook(method, ctx, elem)
             if elem is None:
                 log.debug(f"hook {type(hook).__name__} dropped {task.url}")
                 break
@@ -115,11 +96,9 @@ class HookedEngineBase:
             The transformed value, or `None` if a hook drops it.
         """
         for hook in get_hooks():
-            hook_method = getattr(hook, "post_extract", lambda v: v)
-            if inspect.iscoroutinefunction(hook_method):
-                value = await hook_method(value)
-            else:
-                value = hook_method(value)
+            method = getattr(hook, "post_extract", None)
+            if method is not None:
+                value = await _call_hook(method, value)
             if value is None:
                 log.debug(f"hook {type(hook).__name__} dropped value")
                 break
@@ -275,7 +254,7 @@ class WXPathEngine(HookedEngineBase):
         # Accept either a string expression or a pre-parsed AST
         if isinstance(expression, str):
             bin_or_segs = parser.parse(expression)
-        elif isinstance(expression, (list, Segments, Binary)):
+        elif isinstance(expression, (list, Binary)):
             bin_or_segs = expression
         elif isinstance(expression, Xpath):
             # Wrap bare Xpath in Segments for consistent pipeline handling
@@ -288,7 +267,7 @@ class WXPathEngine(HookedEngineBase):
 
         max_depth = self._get_max_depth(bin_or_segs, max_depth)
 
-        if isinstance(bin_or_segs, (list, Segments)):
+        if isinstance(bin_or_segs, list):
             for index, segment in enumerate(bin_or_segs):
                 if not isinstance(segment, Paginate):
                     continue
@@ -305,17 +284,11 @@ class WXPathEngine(HookedEngineBase):
                 if len(segment.args) == 3 and not isinstance(segment.args[2], Pages):
                     raise ValueError("wx:paginate pages must be an integer")
 
-        crawl_queue: asyncio.Queue[CrawlTask] | asyncio.LifoQueue[CrawlTask] = (
-            asyncio.LifoQueue() if self.strategy is CrawlStrategy.DFS
-            else asyncio.Queue()
-        )
-
+        # Only this loop touches discovered URLs. Workers use the crawler's own queues.
+        crawl_queue: deque[CrawlTask] = deque()
+        take_next = crawl_queue.pop if self.strategy is CrawlStrategy.DFS else crawl_queue.popleft
         inflight: dict[str, CrawlTask] = {}
-        yield_errors = yield_errors if yield_errors is not None else self.yield_errors
-        
-        def is_terminal():
-            return crawl_queue.empty() and not inflight
-
+        yield_errors = self.yield_errors if yield_errors is None else yield_errors
         total_yielded = 0
         pbar = self._get_progress_bar(progress)
 
@@ -323,57 +296,35 @@ class WXPathEngine(HookedEngineBase):
             if pbar is not None:
                 cleanup.callback(pbar.close)
 
-            def submit_pending() -> None:
-                while not crawl_queue.empty():
-                    if len(inflight) == self.limits.max_pending:
-                        break
-                    task = crawl_queue.get_nowait()
-                    crawl_queue.task_done()
-                    if self.stats.requests == self.limits.max_requests:
-                        self.stats.stop_reason = "max_requests"
-                        continue
-                    self.stats.requests += 1
-                    inflight[task.url] = task
-
-                    pagination = None
-                    if task.segments and isinstance(task.segments[0], Paginate):
-                        paginate = task.segments[0]
-                        if len(paginate.args) == 3:
-                            pagination = Pagination(paginate.args[1].value, paginate.args[2].value)
-                        else:
-                            pagination = Pagination(paginate.args[1].value)
-                    self.stats.peak_pending = max(self.stats.peak_pending, len(inflight))
-                    crawler.submit(Request(
-                        task.url, max_retries=0, pagination=pagination,
-                        meta={"limits": self.limits, "stats": self.stats},
-                    ))
-
-            # Seed the pipeline with a dummy task
-            seed_task = self._create_seed_task(bin_or_segs)
-
-            async for output in self._process_pipeline(
-                task=seed_task,
-                elem=None,
-                depth=seed_task.depth,
-                max_depth=max_depth,
-                crawl_queue=crawl_queue,
-                pbar=pbar,
-                yield_errors=yield_errors,
+            # The dummy task puts the seed URLs on the same queue as discovered links.
+            seed = CrawlTask(elem=None, url=None, segments=bin_or_segs, depth=-1)
+            for output in self._process_pipeline(
+                seed, None, max_depth, crawl_queue, pbar, yield_errors
             ):
-                if isinstance(output, dict) and output.get("__type__") == "error":
-                    yield output
-                else:
-                    yield await self.post_extract_hooks(output)
+                yield await self._output(output)
 
-            # If seed processing produced neither crawl work nor output,
-            # terminate early instead of waiting forever on crawler results.
-            if is_terminal():
+            if not crawl_queue:
                 return
 
             responses = aiter(crawler)
-            while not is_terminal():
-                # Submission errors must reach the consumer before waiting for a response.
-                submit_pending()
+            while crawl_queue or inflight:
+                while crawl_queue:
+                    if len(inflight) == self.limits.max_pending:
+                        break
+                    # A pagination click may have spent the last request in the meantime.
+                    if self.stats.requests == self.limits.max_requests:
+                        self.stats.stop_reason = "max_requests"
+                        crawl_queue.clear()
+                        break
+                    task = take_next()
+                    self.stats.requests += 1
+                    inflight[task.url] = task
+                    self.stats.peak_pending = max(self.stats.peak_pending, len(inflight))
+                    crawler.submit(Request(
+                        task.url, max_retries=0, pagination=_pagination(task.segments),
+                        meta={"limits": self.limits, "stats": self.stats},
+                    ))
+
                 if not inflight:
                     break
                 try:
@@ -386,170 +337,111 @@ class WXPathEngine(HookedEngineBase):
 
                 if not resp.terminal:
                     self.stats.responses += 1
-                task = inflight.get(resp.request.url)
-                if task is not None and resp.complete:
-                    inflight.pop(resp.request.url, None)
-
-                if task is None:
-                    self.stats.errors += 1
-                    log.warning(f"Got unexpected response from {resp.request.url}")
-
-                    if yield_errors:
-                        yield {
-                            "__type__": "error",
-                            "url": resp.request.url,
-                            "reason": "unexpected_response",
-                            "status": resp.status,
-                            "body": resp.body
-                        }
-                        
-                    if is_terminal():
-                        break
+                url = resp.request.url
+                task = inflight.pop(url, None) if resp.complete else inflight.get(url)
+                if task is not None and resp.terminal:
                     continue
 
-                if resp.terminal:
-                    if is_terminal():
-                        break
-                    continue
-
-                byte_limit = self.limits.max_response_bytes
-                if byte_limit and not resp.error:
-                    data = resp.body.encode() if isinstance(resp.body, str) else resp.body
-                    if data and len(data) > byte_limit:
-                        resp.error = ResponseTooLarge("Response exceeds max_response_bytes")
-                        resp.body = b""
-
-                if resp.error:
+                error = self._response_error(resp, task)
+                if error is not None:
                     self.stats.errors += 1
-                    log.warning(f"Got error from {resp.request.url}: {resp.error}")
-
                     if yield_errors:
-                        reason = "network_error"
-                        if isinstance(resp.error, ResponseTooLarge):
-                            reason = "response_too_large"
-                        elif isinstance(resp.error, asyncio.TimeoutError):
-                            reason = "timeout"
-                        yield {
-                            "__type__": "error",
-                            "url": resp.page_url or resp.request.url,
-                            "reason": reason,
-                            "exception": str(resp.error),
-                            "status": resp.status,
-                            "body": resp.body
-                        }
-                    if is_terminal():
-                        break
-                    continue
-
-                # NOTE: Consider allowing redirects
-                if resp.status not in self.allowed_response_codes or not resp.body:
-                    self.stats.errors += 1
-                    response_url = resp.page_url or resp.request.url
-                    log.warning(f"Got HTTP {resp.status} or empty response from {response_url}")
-
-                    if yield_errors:
-                        yield {
-                            "__type__": "error",
-                            "url": response_url,
-                            "reason": "bad_status",
-                            "status": resp.status,
-                            "body": resp.body
-                        }
-
-                    if is_terminal():
-                        break
+                        yield error
                     continue
 
                 body = await self.post_fetch_hooks(resp.body, task)
                 if not body:
-                    if is_terminal():
-                        break
                     continue
-
                 elem = parse_html(
-                    body,
-                    base_url=resp.page_url or task.url,
-                    backlink=task.backlink,
-                    depth=task.depth,
-                    response=resp
+                    body, base_url=resp.page_url or task.url, backlink=task.backlink,
+                    depth=task.depth, response=resp,
                 )
-
                 elem = await self.post_parse_hooks(elem, task)
                 if elem is None:
-                    if is_terminal():
-                        break
                     continue
 
-                if task.segments:
-                    async for output in self._process_pipeline(
-                        task=task,
-                        elem=elem,
-                        depth=task.depth,
-                        max_depth=max_depth,
-                        crawl_queue=crawl_queue,
-                        pbar=pbar,
-                        yield_errors=yield_errors,
-                    ):  
-                        total_yielded += 1
-                        if pbar is not None:
-                            pbar.set_postfix(yielded=total_yielded, depth=task.depth,)
-
-                        if isinstance(output, dict) and output.get("__type__") == "error":
-                            yield output
-                        else:
-                            yield await self.post_extract_hooks(output)
-                else:
+                for output in self._process_pipeline(
+                    task, elem, max_depth, crawl_queue, pbar, yield_errors
+                ):
                     total_yielded += 1
                     if pbar is not None:
-                        pbar.set_postfix(yielded=total_yielded, depth=task.depth,)
+                        pbar.set_postfix(yielded=total_yielded, depth=task.depth)
+                    yield await self._output(output)
 
-                    yield await self.post_extract_hooks(elem)
+    async def _output(self, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("__type__") == "error":
+            return value
+        return await self.post_extract_hooks(value)
 
-                # Termination condition
-                if is_terminal():
-                    break
+    def _response_error(self, resp: Response, task: CrawlTask | None) -> dict | None:
+        url = resp.request.url
+        if task is None:
+            log.warning(f"Got unexpected response from {url}")
+            reason = "unexpected_response"
+        else:
+            url = resp.page_url or url
+            limit = self.limits.max_response_bytes
+            if limit and not resp.error:
+                body = resp.body.encode() if isinstance(resp.body, str) else resp.body
+                if body and len(body) > limit:
+                    resp.error = ResponseTooLarge("Response exceeds max_response_bytes")
+                    resp.body = b""
 
+            if resp.error:
+                log.warning(f"Got error from {resp.request.url}: {resp.error}")
+                reason = "network_error"
+                if isinstance(resp.error, ResponseTooLarge):
+                    reason = "response_too_large"
+                elif isinstance(resp.error, asyncio.TimeoutError):
+                    reason = "timeout"
+            elif resp.status not in self.allowed_response_codes or not resp.body:
+                log.warning(f"Got HTTP {resp.status} or empty response from {url}")
+                reason = "bad_status"
+            else:
+                return None
 
-    async def _process_pipeline(
+        error = {
+            "__type__": "error", "url": url, "reason": reason,
+            "status": resp.status, "body": resp.body,
+        }
+        if task is not None and resp.error:
+            error["exception"] = str(resp.error)
+        return error
+
+    def _process_pipeline(
         self,
         task: CrawlTask,
-        elem: Any, 
-        depth: int,
+        elem: Any,
         max_depth: int,
-        crawl_queue: asyncio.Queue[CrawlTask] | asyncio.LifoQueue[CrawlTask],
-        pbar: ProgressBarInterface | None = None,
-        yield_errors: bool | None = None
-    ) -> AsyncGenerator[Any, None]:
-        """Process a crawl_queue of intents for a single crawl branch.
+        crawl_queue: deque[CrawlTask],
+        pbar: ProgressBarInterface | None,
+        yield_errors: bool,
+    ) -> Iterator[Any]:
+        """Evaluate a single page or the initial seed.
 
-        Traverses wxpath segments depth-first within a page while coordinating
-        newly discovered crawl intents back to the shared crawl_queue.
+        Process local intents in order and leave discovered URLs on the shared
+        crawl queue for the next round of submissions.
 
         Args:
             task: The originating crawl task for this branch.
             elem: Current DOM element (or extracted value) being processed.
-            depth: Current traversal depth.
             max_depth: Maximum permitted crawl depth.
             crawl_queue: Shared crawl queue for enqueuing downstream URLs.
 
         Yields:
             object: Extracted values or processed elements as produced by operators.
         """
-        mini_queue: deque[tuple[HtmlElement | Any, list[Binary | Segment] | Segments]] = deque(
-            [(elem, task.segments)]
-        )
-        yield_errors = yield_errors if yield_errors is not None else self.yield_errors
+        if not task.segments and elem is not None:
+            yield elem
+            return
+
+        mini_queue = deque([(elem, task.segments)])
         while mini_queue:
-            elem, bin_or_segs = mini_queue.popleft()
-
-            binary_or_segment = bin_or_segs if isinstance(bin_or_segs, Binary) else bin_or_segs[0]
-            operator = get_operator(binary_or_segment)
-
+            elem, segments = mini_queue.popleft()
+            operator = get_operator(segments if isinstance(segments, Binary) else segments[0])
+            intents = operator(elem, segments, task.depth)
             if yield_errors:
-                intents = _safe_iterator(operator(elem, bin_or_segs, depth))
-            else:
-                intents = operator(elem, bin_or_segs, depth)
-
+                intents = _safe_iterator(intents)
             if not intents:
                 return
 
@@ -557,54 +449,41 @@ class WXPathEngine(HookedEngineBase):
                 if isinstance(intent, DataIntent):
                     yield intent.get_value()
 
+                elif isinstance(intent, ProcessIntent):
+                    mini_queue.append((intent.elem, intent.next_segments))
                 elif isinstance(intent, CrawlIntent):
-                    next_depth = task.depth + 1
-                    if next_depth <= max_depth and intent.url not in self.seen_urls:
-                        if not self.limits.allows(intent.url):
-                            self.stats.skipped_domains += 1
-                            continue
-                        cap = self.limits.max_requests
-                        if cap and len(self.seen_urls) >= cap:
-                            self.stats.stop_reason = "max_requests"
-                            continue
-                        self.seen_urls.add(intent.url)
-                        log.debug(f"Depth: {next_depth}; Enqueuing {intent.url}")
-                        
-                        crawl_queue.put_nowait(
-                            CrawlTask(
-                                elem=None,
-                                url=intent.url,
-                                segments=intent.next_segments,
-                                depth=next_depth,
-                                backlink=task.url,
-                            )
-                        )
-                        if pbar is not None:
-                            pbar.total += 1
-                            pbar.refresh()
+                    if task.depth + 1 > max_depth or intent.url in self.seen_urls:
+                        continue
+                    if not self.limits.allows(intent.url):
+                        self.stats.skipped_domains += 1
+                        continue
+                    cap = self.limits.max_requests
+                    if cap and len(self.seen_urls) >= cap:
+                        self.stats.stop_reason = "max_requests"
+                        continue
+                    self.seen_urls.add(intent.url)
+                    log.debug(f"Depth: {task.depth + 1}; Enqueuing {intent.url}")
+                    crawl_queue.append(CrawlTask(
+                        elem=None, url=intent.url, segments=intent.next_segments,
+                        depth=task.depth + 1, backlink=task.url,
+                    ))
+                    if pbar is not None:
+                        pbar.total += 1
+                        pbar.refresh()
 
-                elif isinstance(intent, (ExtractIntent, ProcessIntent, InfiniteCrawlIntent)):
-                    # immediately traverse the extraction
-                    elem = intent.elem
-                    next_segments = intent.next_segments
-                    mini_queue.append((elem, next_segments))
-
-    def _create_seed_task(self, segments: Segments) -> CrawlTask:
-        return CrawlTask(
-                elem=None,
-                url=None,
-                segments=segments,
-                depth=-1,
-                backlink=None,
-            )
-    
-    def _get_progress_bar(self, progress: bool | ProgressBarInterface) -> ProgressBarInterface:
-        if progress is False:
-            return None
-        elif progress is True:
+    def _get_progress_bar(
+        self, progress: bool | ProgressBarInterface
+    ) -> ProgressBarInterface | None:
+        if progress is True:
             return tqdm(total=0)
-        else:
-            return progress
+        return None if progress is False else progress
+
+
+def _pagination(segments: list) -> Pagination | None:
+    if not segments or not isinstance(segments[0], Paginate):
+        return None
+    _, click, *pages = segments[0].args
+    return Pagination(click.value, pages[0].value) if pages else Pagination(click.value)
 
 
 def _safe_iterator(iterable: Iterable[Any]) -> Iterator[Any]:
