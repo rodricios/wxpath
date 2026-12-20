@@ -180,6 +180,15 @@ class BaseCrawler(abc.ABC):
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         raise NotImplementedError
     
+    def _begin_run(self) -> None:
+        if self._closed:
+            # Previous queues may still contain abandoned results or belong to another loop.
+            self._pending = asyncio.Queue()
+            self._results = asyncio.Queue()
+            self._sem_global = asyncio.Semaphore(self.concurrency)
+            self._sem_host.clear()
+            self._closed = False
+
     def submit(self, req: Request) -> None:
         """Queue a request for fetching or raise if crawler already closed."""
         if self._closed:
@@ -347,7 +356,7 @@ class PlaywrightCrawler(BaseCrawler):
         if self._async_playwright is None or self._stealth_cls is None:
             self._async_playwright, self._stealth_cls = _get_playwright_imports()
 
-        self._closed = False
+        self._begin_run()
         try:
             if self._playwright is None:
                 if self.stealth:
@@ -578,6 +587,20 @@ class PlaywrightCrawler(BaseCrawler):
         start = time.monotonic()
         try:
             page = await context.new_page()
+            if self._robots_policy is not None:
+                async def check_navigation(route) -> None:
+                    request = route.request
+                    if request.is_navigation_request() and request.frame == page.main_frame:
+                        if not await self._robots_policy.can_fetch(
+                            request.url, self._headers.get("User-Agent")
+                        ):
+                            await route.fulfill(status=403, body="Disallowed by robots.txt",
+                                                content_type="text/plain")
+                            return
+                    await route.continue_()
+
+                await page.route("**/*", check_navigation)
+
             navigation = await page.goto(req.url, wait_until="domcontentloaded")
             if navigation is None:
                 raise RuntimeError(f"No navigation response for {req.url}")
@@ -694,7 +717,7 @@ class Crawler(BaseCrawler):
         respect_robots: bool = True,
         **kwargs
     ):
-        super().__init__(**kwargs)
+        super().__init__(headers=headers, proxies=proxies, verify_ssl=verify_ssl, **kwargs)
         cfg = CRAWLER_SETTINGS
 
         self.retry_policy = retry_policy or RetryPolicy()
@@ -755,8 +778,8 @@ class Crawler(BaseCrawler):
 
     async def __aenter__(self) -> "Crawler":
         """Initialize HTTP session and start background workers."""
+        self._begin_run()
         if self._session is None:
-            # self._session = aiohttp.ClientSession(timeout=self._timeout)
             self._session = self.build_session()
 
         # Note: Set robots policy after session is created
@@ -779,6 +802,9 @@ class Crawler(BaseCrawler):
 
         if self._session:
             await self._session.close()
+        self._session = None
+        self._robots_policy = None
+        self._workers = []
 
     def _proxy_for(self, url: str) -> str | None:
         host = urllib.parse.urlsplit(url).hostname

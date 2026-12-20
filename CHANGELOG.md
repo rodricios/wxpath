@@ -1,4 +1,11 @@
 ## Unreleased
+
+## 0.7.1
+- Check robots.txt before clicking through to another browser document.
+- Forward HTTP headers, proxy settings and TLS verification options.
+- Isolate successive crawls and release background tasks when a stream closes.
+
+## 0.7.0
 - Add `//wx:paginate(extract, click=..., pages=...)` for browser click pagination.
 - Stream each page's extraction results and stop at a missing control, unchanged page, or page limit.
 - Add optional headless crawler backends: `PlaywrightCrawler` and `FlareSolverrCrawler`

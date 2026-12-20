@@ -53,6 +53,10 @@ for item in wxpath.wxpath_async_blocking_iter(path_expr, max_depth=1):
 ```
 
 
+For JavaScript pages, install `pip install "wxpath[playwright]"` and run
+`python -m playwright install chromium`. See the [browser pagination guide](docs/guide/language-design.md#browser-click-pagination)
+for a complete example with `PlaywrightCrawler`.
+
 ## Why wxpath?
 
 Most web scrapers force you to write crawl control flow first, and extraction second.
@@ -68,9 +72,10 @@ Most web scrapers force you to write crawl control flow first, and extraction se
 Extract clean, structured JSON hierarchies directly from the graph - feed your LLMs signal, not noise. Refer to [LangChain Integration](https://rodricios.github.io/wxpath/api/integrations/langchain/) for more details.
 
 
-### Deterministic
+### Execution order
 
-**wxpath** is deterministic (read: not powered by LLMs). While we can't guarantee the network is stable, we can guarantee the traversal is.
+Expressions specify the traversal rules. Concurrent requests can finish in
+different orders, so the stream does not guarantee a stable order across URLs.
 
 ## Documentation (WIP)
 
@@ -480,7 +485,6 @@ You can also use [settings.py](src/wxpath/settings.py) to enable caching, thrott
 The following features are not yet supported:
 
 - Automatic proxy rotation
-- Browser-based rendering (JavaScript execution)
 - Strict result ordering
 
 
