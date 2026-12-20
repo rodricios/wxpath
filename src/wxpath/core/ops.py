@@ -1,5 +1,4 @@
 from typing import Callable, Iterable
-from urllib.parse import urljoin
 
 import elementpath
 from elementpath import (
@@ -17,7 +16,7 @@ from elementpath.datatypes import AnyAtomicType
 from elementpath.xpath3 import XPath3Parser
 from lxml import html
 
-from wxpath.core.dom import get_absolute_links_from_elem_and_xpath
+from wxpath.core.dom import Link, _make_links_absolute, get_absolute_links_from_elem_and_xpath
 from wxpath.core.exceptions import (
     XPathEvaluationError,
     XPathRuntimeError,
@@ -204,15 +203,15 @@ def _handle_xpath(curr_elem: html.HtmlElement,
         ) from e
     
     next_segments = curr_segments[1:]
+    if isinstance(elems, Link):
+        elems = [elems]
     for elem in elems:
-        value_or_elem = WxStr(
-            elem, base_url=base_url, 
-            depth=curr_depth
-        ) if isinstance(elem, str) else elem
-        if len(curr_segments) == 1:
-            yield DataIntent(value=value_or_elem)
+        if isinstance(elem, str) or (next_segments and isinstance(elem, Link)):
+            elem = WxStr(str(elem), base_url=base_url, depth=curr_depth)
+        if next_segments:
+            yield ProcessIntent(elem=elem, next_segments=next_segments)
         else:
-            yield ProcessIntent(elem=value_or_elem, next_segments=next_segments)
+            yield DataIntent(value=elem)
 
 
 @register('//url', (ContextItem,))
@@ -233,7 +232,7 @@ def _handle_url_eval(curr_elem: html.HtmlElement | str,
     url_call = curr_segments[0] # type: Url
 
     if isinstance(url_call.args[0], ContextItem):
-        urls = [urljoin(getattr(curr_elem, 'base_url', None) or '', curr_elem)]
+        urls = _make_links_absolute(curr_elem, getattr(curr_elem, 'base_url', None) or '')
     else:
         _path_exp = url_call.args[0].value
         # TODO: If prior xpath operation is XPATH_FN_MAP_FRAG, then this will likely fail.
@@ -374,9 +373,6 @@ def _handle_binary(curr_elem: html.HtmlElement | str,
         results = [results]
 
     for result in results:
-        if isinstance(result, str):
-            value_or_elem = WxStr(result, base_url=base_url, depth=curr_depth) 
-        else:
-            value_or_elem = result
-
-        yield ProcessIntent(elem=value_or_elem, next_segments=next_segments)
+        if isinstance(result, Link):
+            result = WxStr(str(result), base_url=base_url, depth=curr_depth)
+        yield ProcessIntent(elem=result, next_segments=next_segments)
