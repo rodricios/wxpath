@@ -16,6 +16,7 @@ from wxpath.core.models import (
     CrawlStrategy,
     CrawlTask,
     DataIntent,
+    Intent,
     ProcessIntent,
 )
 from wxpath.core.ops import get_operator
@@ -195,7 +196,7 @@ class WXPathEngine(HookedEngineBase):
                             raise
                         stats.stop_reason = "max_duration"
                         break
-                    if isinstance(row, dict) and row.get("__type__") == "error":
+                    if _is_error(row):
                         yield row
                         continue
                     stats.results += 1
@@ -289,7 +290,6 @@ class WXPathEngine(HookedEngineBase):
         take_next = crawl_queue.pop if self.strategy is CrawlStrategy.DFS else crawl_queue.popleft
         inflight: dict[str, CrawlTask] = {}
         yield_errors = self.yield_errors if yield_errors is None else yield_errors
-        total_yielded = 0
         pbar = self._get_progress_bar(progress)
 
         async with self.crawler as crawler, contextlib.AsyncExitStack() as cleanup:
@@ -363,13 +363,12 @@ class WXPathEngine(HookedEngineBase):
                 for output in self._process_pipeline(
                     task, elem, max_depth, crawl_queue, pbar, yield_errors
                 ):
-                    total_yielded += 1
-                    if pbar is not None:
-                        pbar.set_postfix(yielded=total_yielded, depth=task.depth)
+                    if pbar is not None and not _is_error(output):
+                        pbar.set_postfix(yielded=self.stats.results + 1, depth=task.depth)
                     yield await self._output(output)
 
     async def _output(self, value: Any) -> Any:
-        if isinstance(value, dict) and value.get("__type__") == "error":
+        if _is_error(value):
             return value
         return await self.post_extract_hooks(value)
 
@@ -435,20 +434,20 @@ class WXPathEngine(HookedEngineBase):
             yield elem
             return
 
+        page_url = getattr(elem, "base_url", None) or task.url
         mini_queue = deque([(elem, task.segments)])
         while mini_queue:
             elem, segments = mini_queue.popleft()
-            operator = get_operator(segments if isinstance(segments, Binary) else segments[0])
-            intents = operator(elem, segments, task.depth)
+            intents = _operator_intents(elem, segments, task.depth)
             if yield_errors:
                 intents = _safe_iterator(intents)
-            if not intents:
-                return
 
             for intent in intents:
-                if isinstance(intent, DataIntent):
+                if _is_error(intent):
+                    self.stats.errors += 1
+                    yield {**intent, "url": page_url}
+                elif isinstance(intent, DataIntent):
                     yield intent.get_value()
-
                 elif isinstance(intent, ProcessIntent):
                     mini_queue.append((intent.elem, intent.next_segments))
                 elif isinstance(intent, CrawlIntent):
@@ -486,28 +485,26 @@ def _pagination(segments: list) -> Pagination | None:
     return Pagination(click.value, pages[0].value) if pages else Pagination(click.value)
 
 
+def _is_error(value: Any) -> bool:
+    return isinstance(value, dict) and value.get("__type__") == "error"
+
+
+def _operator_intents(elem: Any, segments: Binary | Segments, depth: int) -> Iterator[Intent]:
+    operator = get_operator(segments if isinstance(segments, Binary) else segments[0])
+    yield from operator(elem, segments, depth)
+
+
 def _safe_iterator(iterable: Iterable[Any]) -> Iterator[Any]:
-    """Wrap an iterable in a try/except block and return an iterator that yields the 
-    result or the error.
-    """
-    it = iter(iterable)
-    while True:
-        try:
-            yield next(it)
-        except StopIteration:
-            break
-        except XPathEvaluationError as e:
-            yield {
-                "__type__": "error",
-                "reason": "xpath_evaluation_error",
-                "exception": str(e),
-            }
-        except Exception as e:
-            yield {
-                "__type__": "error",
-                "reason": "iterator_error",
-                "exception": str(e),
-            }
+    """Report an operator failure once and leave other branches free to run."""
+    try:
+        yield from iterable
+    except Exception as exc:
+        xpath_error = isinstance(exc, XPathEvaluationError)
+        yield {
+            "__type__": "error",
+            "reason": "xpath_evaluation_error" if xpath_error else "iterator_error",
+            "exception": str(exc),
+        }
 
 
 def wxpath_async(path_expr: str | Segments | Binary,
