@@ -1,4 +1,5 @@
 import urllib.parse
+from collections.abc import Iterator
 
 import elementpath
 from elementpath import XPathContext, XPathFunction
@@ -96,26 +97,11 @@ def register_wxpath_function(name, nargs=None, **kwargs):
             e.g. nargs=(1, None) for "at least one argument".
     """
     
-    # Define the token on the class (this registers the symbol)
-    # Check if this is a prefixed function (e.g. 'wx:depth')
     if ':' in name:
-        prefix, local_name = name.split(':', 1)
-        kwargs['prefix'] = prefix
-        # kwargs['namespace'] = WX_NAMESPACE
-        name = local_name
-        
-    # Register the token symbol
-    # WXPathParser.function(name, nargs=nargs, **kwargs)
-    # Register the token symbol and capture the created class
+        kwargs['prefix'], name = name.split(':', 1)
     token_class = WXPathParser.function(name, nargs=nargs, **kwargs)
-    # Return a decorator to define the 'evaluate' method
+
     def decorator(func):
-        # @WXPathParser.method(name)
-        # def evaluate(self, context=None):
-        #     # 'self' is the Token instance. 
-        #     # 'self.get_argument(context, index)' evaluates arguments.
-        #     return func(self, context)
-        # return evaluate
         token_class.evaluate = func
         return func
     return decorator
@@ -184,7 +170,6 @@ def wx_fetch_time(_: XPathFunction, context: XPathContext):
     return resp.latency
 
 
-# @register_wxpath_function('wx:status-code', nargs=0)
 @register_wxpath_function('wx:status-code', nargs=0)
 def wx_status_code(_: XPathFunction, context: XPathContext) -> int:
     if context is None:
@@ -279,72 +264,42 @@ def wx_main_article_text(_: XPathFunction, context: XPathContext):
         log.exception('Failed to extract main article text')
         return ''
 
+
+def _contains(
+    fn: XPathFunction, context: XPathContext, *, ignore_case: bool = False
+) -> Iterator[bool]:
+    def argument(index: int) -> str:
+        arg = fn.get_argument(context, index)
+        value = fn.string_value(arg) if hasattr(fn, 'string_value') else str(arg or '')
+        return value.lower() if ignore_case else value
+
+    haystack = argument(0)
+    for i in range(1, fn.arity):
+        yield argument(i) in haystack
+
+
 @register_wxpath_function('wx:contains-all', nargs=(1, None))
-def wx_contains_all(self: XPathFunction, context: XPathContext):
+def wx_contains_all(self: XPathFunction, context: XPathContext) -> bool:
     """Returns true if the first argument contains all subsequent arguments."""
-    arg0 = self.get_argument(context, 0)
-    # Get string value (handles nodes, strings, numbers appropriately)
-    haystack = self.string_value(arg0) if hasattr(self, 'string_value') else str(arg0 or '')
-    
-    for i in range(1, self.arity):
-        arg = self.get_argument(context, i)
-        needle = self.string_value(arg) if hasattr(self, 'string_value') else str(arg or '')
-        if needle not in haystack:
-            return False
-    
-    return True
+    return all(_contains(self, context))
 
 
 @register_wxpath_function('wx:contains-all-i', nargs=(1, None))
-def wx_contains_all_i(self: XPathFunction, context: XPathContext):
-    """Returns true if the first argument contains all subsequent arguments."""
-    arg0 = self.get_argument(context, 0)
-    # Get string value (handles nodes, strings, numbers appropriately)
-    haystack = (self.string_value(arg0).lower() if hasattr(self, 'string_value') else 
-                str(arg0 or '').lower())
-    
-    for i in range(1, self.arity):
-        arg = self.get_argument(context, i)
-        needle = (self.string_value(arg).lower() if hasattr(self, 'string_value') else 
-                 str(arg or '').lower())
-        if needle not in haystack:
-            return False
-    
-    return True
+def wx_contains_all_i(self: XPathFunction, context: XPathContext) -> bool:
+    """Case-insensitive wx:contains-all."""
+    return all(_contains(self, context, ignore_case=True))
 
 
 @register_wxpath_function('wx:contains-any', nargs=(1, None))
-def wx_contains_any(self: XPathFunction, context: XPathContext):
+def wx_contains_any(self: XPathFunction, context: XPathContext) -> bool:
     """Returns true if the first argument contains any of the subsequent arguments."""
-    arg0 = self.get_argument(context, 0)
-    # Get string value (handles nodes, strings, numbers appropriately)
-    haystack = self.string_value(arg0) if hasattr(self, 'string_value') else str(arg0 or '')
-    
-    for i in range(1, self.arity):
-        arg = self.get_argument(context, i)
-        needle = self.string_value(arg) if hasattr(self, 'string_value') else str(arg or '')
-        if needle in haystack:
-            return True
-    
-    return False
+    return any(_contains(self, context))
 
 
 @register_wxpath_function('wx:contains-any-i', nargs=(1, None))
-def wx_contains_any_i(self: XPathFunction, context: XPathContext):
-    """Returns true if the first argument contains any of the subsequent arguments."""
-    arg0 = self.get_argument(context, 0)
-    # Get string value (handles nodes, strings, numbers appropriately)
-    haystack = (self.string_value(arg0).lower() if hasattr(self, 'string_value') else 
-                str(arg0 or '').lower())
-    
-    for i in range(1, self.arity):
-        arg = self.get_argument(context, i)
-        needle = (self.string_value(arg).lower() if hasattr(self, 'string_value') else 
-                 str(arg or '').lower())
-        if needle in haystack:
-            return True
-    
-    return False
+def wx_contains_any_i(self: XPathFunction, context: XPathContext) -> bool:
+    """Case-insensitive wx:contains-any."""
+    return any(_contains(self, context, ignore_case=True))
 
 
 def node_to_lxml(node: XPathNode) -> html.HtmlElement:
