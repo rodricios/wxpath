@@ -97,9 +97,8 @@ def get_async_session(
 
 
 class BaseCrawler(abc.ABC):
-    """Base class with retry and throttling logic.
-    TODO: Should likely rename.
-    """
+    """Shared worker pool, retry and throttling logic."""
+
     def __init__(
             self, 
             *,
@@ -119,13 +118,11 @@ class BaseCrawler(abc.ABC):
         cfg = CRAWLER_SETTINGS
         self._closed = False
 
-        #### CONCURRENCY CONFIG ####
         self.concurrency = concurrency if concurrency is not None else cfg.concurrency
         self.per_host = per_host if per_host is not None else cfg.per_host
 
         self._sem_global = asyncio.Semaphore(self.concurrency)
         self._sem_host = defaultdict(lambda: asyncio.Semaphore(self.per_host))
-        #### END CONCURRENCY CONFIG ####
         
         self._verify_ssl = verify_ssl if verify_ssl is not None else getattr(
             cfg, "verify_ssl", True
@@ -135,8 +132,6 @@ class BaseCrawler(abc.ABC):
         self._timeout = aiohttp.ClientTimeout(total=timeout)
 
         self._headers = cfg.headers | (headers or {})
-
-        #### THROTTLING CONFIG ####
 
         # auto-throttle defaults
         auto_throttle_target_concurrency = auto_throttle_target_concurrency \
@@ -156,16 +151,14 @@ class BaseCrawler(abc.ABC):
             start_delay=auto_throttle_start_delay,
             max_delay=auto_throttle_max_delay,
         )
-        #### END THROTTLING CONFIG ####
 
-        #### INTERNAL COMMUNICATION CHANNELS ####
         self._pending: asyncio.Queue[Request] = asyncio.Queue()
         self._results: asyncio.Queue[Response] = asyncio.Queue(maxsize=self.concurrency)
-        #### END INTERNAL COMMUNICATION CHANNELS ####
 
         self.retry_policy = retry_policy or RetryPolicy()
-
         self._stats = CrawlerStats()
+        self._session: aiohttp.ClientSession | None = None
+        self._workers: list[asyncio.Task] = []
 
         _proxies = proxies if proxies is not None else cfg.proxies
         self._proxies = _proxies if (isinstance(_proxies, defaultdict) or _proxies) else {}
@@ -174,13 +167,28 @@ class BaseCrawler(abc.ABC):
         self._robots_policy: RobotsTxtPolicy | None = None
 
     @abc.abstractmethod
-    async def __aenter__(self) -> "Crawler":
+    async def __aenter__(self) -> "BaseCrawler":
         raise NotImplementedError
     
-    @abc.abstractmethod
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        raise NotImplementedError
-    
+    async def __aexit__(self, *_) -> None:
+        """Stop workers before closing the session they use."""
+        self._closed = True
+        for worker in self._workers:
+            worker.cancel()
+        await asyncio.gather(*self._workers, return_exceptions=True)
+        self._workers = []
+
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+        self._robots_policy = None
+
+    def _start_workers(self) -> None:
+        self._workers = [
+            asyncio.create_task(self._worker(), name=f"crawler-worker-{i}")
+            for i in range(self.concurrency)
+        ]
+
     def _begin_run(self) -> None:
         if self._closed:
             # Previous queues may still contain abandoned results or belong to another loop.
@@ -201,7 +209,6 @@ class BaseCrawler(abc.ABC):
 
     async def _result_iter(self) -> AsyncIterator[Response]:
         """Async iterator yielding responses as workers produce them."""
-        # while not self._closed:
         while not (self._closed and self._results.empty()):
             resp = await self._results.get()
             self._results.task_done()
@@ -287,7 +294,6 @@ class BaseCrawler(abc.ABC):
                     return None
 
                 return resp
-                # return Response(req, resp.status, body, dict(resp.headers))
             except asyncio.CancelledError:
                 # Normal during shutdown / timeout propagation
                 log.debug("cancelled error", extra={"url": req.url})
@@ -348,12 +354,9 @@ class PlaywrightCrawler(BaseCrawler):
 
         self._async_playwright: Callable[[], Any] | None = None
         self._stealth_cls: Any | None = None
-        self._stealth_playwright = None
         self._playwright: Playwright | None = None
         self._browser = None
         self._cache_backend = None
-        self._session: aiohttp.ClientSession | None = None
-        self._workers: list[asyncio.Task] = []
 
         self._null_lock = nullcontext()
 
@@ -386,10 +389,7 @@ class PlaywrightCrawler(BaseCrawler):
             if CACHE_SETTINGS.enabled and self._cache_backend is None:
                 self._cache_backend = get_cache_backend()
 
-            self._workers = [
-                asyncio.create_task(self._worker(), name=f"crawler-worker-{i}")
-                for i in range(self.concurrency)
-            ]
+            self._start_workers()
         except BaseException:
             await self.__aexit__(None, None, None)
             raise
@@ -397,16 +397,7 @@ class PlaywrightCrawler(BaseCrawler):
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         """Tear down workers, browser resources, and cache backend."""
-        self._closed = True
-
-        for worker in self._workers:
-            worker.cancel()
-        await asyncio.gather(*self._workers, return_exceptions=True)
-        self._workers = []
-
-        if self._session is not None:
-            await self._session.close()
-            self._session = None
+        await super().__aexit__(exc_type, exc_val, exc_tb)
 
         if self._cache_backend is not None:
             close_fn = getattr(self._cache_backend, "close", None)
@@ -423,7 +414,6 @@ class PlaywrightCrawler(BaseCrawler):
         self._playwright = None
         self._browser = None
         self._cache_backend = None
-        self._robots_policy = None
 
     def _build_raw_headers(self, headers: Mapping[str, str]) -> tuple[tuple[bytes, bytes], ...]:
         """Build aiohttp-compatible raw headers.
@@ -762,37 +752,14 @@ class Crawler(BaseCrawler):
         respect_robots: bool = True,
         **kwargs
     ):
-        super().__init__(headers=headers, proxies=proxies, verify_ssl=verify_ssl, **kwargs)
-        cfg = CRAWLER_SETTINGS
-
-        self.retry_policy = retry_policy or RetryPolicy()
-
-        # auto-throttle defaults
-        auto_throttle_target_concurrency = auto_throttle_target_concurrency \
-            if auto_throttle_target_concurrency is not None \
-            else cfg.auto_throttle_target_concurrency
-        
-        auto_throttle_start_delay = auto_throttle_start_delay \
-            if auto_throttle_start_delay is not None \
-            else cfg.auto_throttle_start_delay
-
-        auto_throttle_max_delay = auto_throttle_max_delay \
-            if auto_throttle_max_delay is not None \
-            else cfg.auto_throttle_max_delay
-
-        self.throttler = throttler or AutoThrottler(
-            target_concurrency=auto_throttle_target_concurrency or self.concurrency/4.0,
-            start_delay=auto_throttle_start_delay,
-            max_delay=auto_throttle_max_delay,
+        super().__init__(
+            headers=headers, proxies=proxies, verify_ssl=verify_ssl,
+            retry_policy=retry_policy, throttler=throttler, respect_robots=respect_robots,
+            auto_throttle_target_concurrency=auto_throttle_target_concurrency,
+            auto_throttle_start_delay=auto_throttle_start_delay,
+            auto_throttle_max_delay=auto_throttle_max_delay,
+            **kwargs,
         )
-
-        self._session: aiohttp.ClientSession | None = None
-        self._workers: list[asyncio.Task] = []
-        self._closed = False
-        self._stats = CrawlerStats()
-
-        self.respect_robots = respect_robots if respect_robots is not None else cfg.respect_robots
-        self._robots_policy: RobotsTxtPolicy | None = None
 
         # WARN: If SQLiteBackend caching is enabled and min(concurrency, per_host) > 1,
         #       write-contention is likely to occur.
@@ -831,38 +798,9 @@ class Crawler(BaseCrawler):
         if self.respect_robots:
             self._robots_policy = RobotsTxtPolicy(self._session)
 
-        self._workers = [
-            asyncio.create_task(self._worker(), name=f"crawler-worker-{i}")
-            for i in range(self.concurrency)
-        ]
+        self._start_workers()
         return self
 
-    async def __aexit__(self, *_) -> None:
-        """Tear down workers and close the HTTP session."""
-        self._closed = True
-        for w in self._workers:
-            w.cancel()
-
-        await asyncio.gather(*self._workers, return_exceptions=True)
-
-        if self._session:
-            await self._session.close()
-        self._session = None
-        self._robots_policy = None
-        self._workers = []
-
-    def _proxy_for(self, url: str) -> str | None:
-        host = urllib.parse.urlsplit(url).hostname
-        try:
-            # bracket notation first, for defaultdicts
-            value = self._proxies[host]
-        except KeyError:
-            value = self._proxies.get(host)
-        
-        if not value:
-            log.debug("proxy", extra={"host": host, "value": value})
-        return value
-    
     async def _fetch_one(self, req: Request) -> Response | None:
         start = time.monotonic()
         limits = req.meta.get("limits", CrawlLimits())

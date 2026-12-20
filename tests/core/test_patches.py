@@ -412,3 +412,16 @@ class TestWXPathFunctions:
         hrefs = [str(link) for link in result]
         # Should include external.com but not bbc.co.uk
         assert any("external.com" in href for href in hrefs)
+
+
+@pytest.mark.parametrize('name, expected, empty', [
+    ('contains-all', False, True),
+    ('contains-all-i', True, True),
+    ('contains-any', True, False),
+    ('contains-any-i', True, False),
+])
+def test_contains_predicates(name, expected, empty):
+    page = html.fromstring('<html><body><p>Tea</p></body></html>', parser=html_parser_with_xpath3)
+    assert page.xpath3(f"/wx:{name}(//p, 'tea', 'Tea')") is expected
+    assert page.xpath3(f"/wx:{name}(//p)") is empty
+    assert page.xpath3(f"/wx:{name}(//p, 'TEA')") is name.endswith('-i')

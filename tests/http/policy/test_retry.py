@@ -1,4 +1,4 @@
-from wxpath.http.client.request import Request
+from wxpath.http.client.request import Pagination, Request
 from wxpath.http.policy.retry import RetryPolicy
 
 
@@ -39,3 +39,14 @@ def test_backoff_increases():
     d2 = policy.get_delay(req)
 
     assert d2 > d1
+
+
+def test_retry_keeps_click_instructions_and_starts_a_new_clock():
+    req = Request("http://example.com", pagination=Pagination("//a", 3), created_at=0)
+    retry = req.copy_for_retry()
+
+    assert req.retries == 0
+    assert retry.retries == 1
+    assert retry.created_at > req.created_at
+    assert retry.pagination == req.pagination
+    assert retry.meta is req.meta

@@ -1,5 +1,5 @@
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 
@@ -44,17 +44,7 @@ class Request:
 
     def copy_for_retry(self) -> 'Request':
         """Create a copy incrementing the retry counter for scheduling."""
-        return Request(
-            url=self.url,
-            method=self.method,
-            headers=self.headers,
-            timeout=self.timeout,
-            retries=self.retries + 1,
-            max_retries=self.max_retries,
-            dont_retry=self.dont_retry,
-            meta=self.meta,
-            pagination=self.pagination,
-        )
+        return replace(self, retries=self.retries + 1, created_at=time.monotonic())
 
     @property
     def hostname(self) -> str:

@@ -3,26 +3,12 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Iterable, Iterator, TypeAlias
 
-try:
-    from enum import StrEnum
-except ImportError:
-    from enum import Enum
-
-    class StrEnum(str, Enum):
-        pass
-
-
 TOKEN_SPEC = [
     ("NUMBER",   r"\d+\.\d+"),
     ("INTEGER",  r"\d+"),
     ("STRING",   r"'([^'\\]|\\.)*'|\"([^\"\\]|\\.)*\""), # TODO: Rename to URL Literal
     ("PAGINATE", r"//\s*wx:paginate"),
-    ("WXPATH",   r"/{0,3}\s*url"),  # Must come before NAME to match 'url' as WXPATH
-    # ("///URL",   r"/{3}\s*url"),
-    # ("//URL",    r"/{2}\s*url"),
-    # ("/URL",      r"/{1}\s*url"),
-    ("URL",      r"\s*url"),  # Must come before NAME to match 'url' as WXPATH
-    # ("NAME",     r"[a-zA-Z_][a-zA-Z0-9_]*"),
+    ("WXPATH",   r"/{0,3}\s*url"),  # url, /url, //url, ///url
     ("FOLLOW",   r",?\s{,}follow="),
     ("DEPTH",    r",?\s{,}depth="),
     ("OP",       r"\|\||<=|>=|!=|=|<|>|\+|-|\*|/|!"),  # Added || for string concat
@@ -75,10 +61,7 @@ def tokenize(src: str):
     _validate_expression_input(src, "tokenize")
     for m in TOKEN_RE.finditer(src):
         kind = m.lastgroup
-        # # NOTE: in order to preserve native XPath expressions that contain whitespace,
-        # # for example, "and not(...)", we can't skip whitespace
-        # if kind == "WS":
-        #     continue
+        # Keep whitespace. Think "and not(...)" in a native XPath expression.
         yield Token(kind, m.group(), m.start(), m.end())
     yield Token("EOF", "", len(src), len(src))
 
@@ -245,32 +228,6 @@ class Parser:
 
         return left
     
-    @staticmethod
-    def _validate_segments(func):
-        """Decorator that validates segment invariants after parsing.
-
-        Raises ValueError if the xpath in ``url(<xpath>)`` begins with ``/``
-        or ``//`` when it follows an Xpath segment.
-
-        Args:
-            func: A bound method that returns a list of segments.
-
-        Returns:
-            The wrapped function that performs validation.
-        """
-        def _func(self) -> Segments:
-            segments = func(self)
-            for seg1, seg2 in pairwise(segments):
-                if isinstance(seg1, Xpath) and isinstance(seg2, Url):
-                    if seg2.args[0].value.startswith(("/", "//")):
-                        raise ValueError(
-                            f"Invalid segments: {segments}. the <xpath> in url(<xpath>)"
-                            " may not begin with / or // if following an Xpath segment."
-                        )
-            return segments
-        return _func
-
-    @_validate_segments
     def parse_segments(self) -> Segments:
         """Parse a sequence of wxpath segments: url() calls interspersed with xpath.
 
@@ -285,38 +242,35 @@ class Parser:
         Returns:
             A Segments list containing the parsed Url and Xpath nodes.
         """
-        segments = []
-        
-        while self.token.type != "EOF":
+        segments = Segments()
+
+        while self.token.type not in ("EOF", "RPAREN", "COMMA", "RBRACE"):
             if self.token.type == "WXPATH":
                 # Parse url() call
                 call = self.nud()
-                if call is not None:
-                    if isinstance(call, (Segments, list)):
-                        segments.extend(call)
-                    else:
-                        segments.append(call)
+                if isinstance(call, list):
+                    segments.extend(call)
+                elif call is not None:
+                    segments.append(call)
             elif self.token.type == "PAGINATE":
                 self.advance()
                 if self.token.type != "LPAREN":
                     raise SyntaxError("wx:paginate requires arguments")
                 segments.append(self.parse_paginate_call())
-            elif self.token.type == "RPAREN":
-                # End of nested context
-                break
-            elif self.token.type == "COMMA":
-                # Argument separator - stop segment parsing
-                break
-            elif self.token.type == "RBRACE":
-                # End of map context - stop segment parsing
-                break
             else:
-                # Capture xpath content until next url() or end
-                xpath_content = self.capture_xpath_until_wxpath_or_end()
-                if xpath_content.strip():
-                    segments.append(Xpath(xpath_content.strip()))
-        
-        return Segments(segments)
+                xpath = self.capture_xpath_until_wxpath_or_end().strip()
+                if xpath:
+                    segments.append(Xpath(xpath))
+
+        # After //a, url(@href) is relative to each link.
+        for previous, current in pairwise(segments):
+            if isinstance(previous, Xpath) and isinstance(current, Url):
+                if current.args[0].value.startswith("/"):
+                    raise ValueError(
+                        f"Invalid segments: {segments}. the <xpath> in url(<xpath>)"
+                        " may not begin with / or // if following an Xpath segment."
+                    )
+        return segments
 
     def parse_paginate_call(self) -> Paginate:
         """Parse an extraction XPath and browser click options.
@@ -450,15 +404,10 @@ class Parser:
         brace_depth = 0
         
         while self.token.type != "EOF":
-            # Stop conditions (only at depth 0 for both parens and braces)
             if paren_depth == 0 and brace_depth == 0:
-                if self.token.type in ("WXPATH", "PAGINATE"):
+                if self.token.type in ("WXPATH", "PAGINATE", "RPAREN", "COMMA"):
                     break
-                if self.token.type == "RPAREN":
-                    break
-                if self.token.type == "COMMA":
-                    break
-            
+
             # Track paren depth for xpath functions
             if self.token.type == "LPAREN":
                 paren_depth += 1
@@ -482,7 +431,7 @@ class Parser:
         
         return result
 
-    def capture_url_arg_content(self) -> list[Call | Xpath | ContextItem]:
+    def capture_url_arg_content(self) -> list[Call | Xpath | Depth]:
         """Capture content inside a url() call, handling nested wxpath expressions.
 
         Supports patterns like::
@@ -500,85 +449,41 @@ class Parser:
         """
         elements = []
         current_xpath = ""
-        paren_balance = 1  # We're already inside the opening paren of url()
-        brace_balance = 0  # Track braces for map constructors
-        reached_follow_token = False
-        reached_depth_token = False
         follow_xpath = ""
         depth_number = ""
+        argument = "XPATH"
+        paren_balance = 1  # We're already inside the opening paren of url()
 
-        while paren_balance > 0 and self.token.type != "EOF":
-            if self.token.type == "WXPATH":
-                # Found nested wxpath: save any accumulated xpath content first
+        while self.token.type != "EOF":
+            kind = self.token.type
+            if kind == "WXPATH":
                 if current_xpath.strip():
                     elements.append(Xpath(current_xpath.strip()))
                     current_xpath = ""
-                
-                # Parse the nested url() call using nud()
-                # This recursively handles deeply nested wxpath
-                nested_call = self.nud()
-                if nested_call is not None:
-                    elements.append(nested_call)
+                elements.append(self.nud())
+                continue
 
-            elif self.token.type == "FOLLOW":
-                reached_follow_token = True
-                reached_depth_token = False
+            if kind in ("FOLLOW", "DEPTH"):
+                argument = kind
                 self.advance()
+                continue
 
-            elif self.token.type == "DEPTH":
-                reached_depth_token = True
-                reached_follow_token = False
-                self.advance()
-
-            elif self.token.type == "LPAREN":
-                # Opening paren that's NOT part of a url() call
-                # (it's part of an xpath function like contains(), starts-with(), etc.)
+            # Only the outer ')' ends the call. Keep contains(), maps, etc. intact.
+            if kind == "LPAREN":
                 paren_balance += 1
-                if not reached_follow_token:
-                    current_xpath += self.token.value
-                else:
-                    follow_xpath += self.token.value
-                self.advance()
-                
-            elif self.token.type == "RPAREN":
+            elif kind == "RPAREN":
                 paren_balance -= 1
-                if paren_balance == 0:
-                    # This is the closing paren of the outer url()
+                if not paren_balance:
                     break
-                if not reached_follow_token:
-                    current_xpath += self.token.value
-                else:
-                    follow_xpath += self.token.value
-                self.advance()
 
-            elif self.token.type == "LBRACE":
-                # Opening brace for map constructors
-                brace_balance += 1
-                if not reached_follow_token:
-                    current_xpath += self.token.value
-                else:
-                    follow_xpath += self.token.value
-                self.advance()
-
-            elif self.token.type == "RBRACE":
-                brace_balance -= 1
-                if not reached_follow_token:
-                        current_xpath += self.token.value
-                else:
-                    follow_xpath += self.token.value
-                self.advance()
-                
+            if argument == "FOLLOW":
+                follow_xpath += self.token.value
+            elif argument == "DEPTH" and kind not in ("LPAREN", "RPAREN", "LBRACE", "RBRACE"):
+                depth_number += self.token.value
             else:
-                # Accumulate all other tokens as xpath content
-                if reached_follow_token:
-                    follow_xpath += self.token.value
-                elif reached_depth_token:
-                    depth_number += self.token.value
-                else:
-                    current_xpath += self.token.value
+                current_xpath += self.token.value
+            self.advance()
 
-                self.advance()
-        
         if paren_balance != 0:
             raise SyntaxError("unbalanced parentheses in url()")
         
@@ -602,24 +507,15 @@ class Parser:
         """Parse a function call (including url variants) and specialize node types."""
         self.advance()  # consume '('
         args = []
-        follow_arg = None
 
         if func_name.endswith("url"):
             if self.token.type == "STRING":
                 # Simple case: url('literal string')
                 args = [String(self.token.value[1:-1])]  # strip quotes
                 self.advance()
-                # Handle follow=...
-                if self.token.type == "FOLLOW":
-                    follow_arg = self.capture_url_arg_content()
-                    args.extend(follow_arg)
-                if self.token.type == "DEPTH":
-                    depth_arg = self.capture_url_arg_content()
-                    args.extend(depth_arg)
+                if self.token.type in ("FOLLOW", "DEPTH"):
+                    args.extend(self.capture_url_arg_content())
             elif self.token.type == "WXPATH":
-                # Nested wxpath: url( url('...')//a/@href ) or url( /url(...) )
-                # NOTE: We used to use capture_url_arg_content to handle nested wxpath and xpath
-                # args = self.capture_url_arg_content()
                 args = self.nud()
             else:
                 # Simple xpath argument: url(//a/@href)
@@ -641,74 +537,33 @@ class Parser:
 
         return _specify_call_types(func_name, args)
 
-def _specify_call_types(func_name: str, args: list) -> Call | Segments:
-    """
-    Specify the type of a call based on the function name and arguments.
-    TODO: Provide example wxpath expressions for each call type.
-    
-    Args:
-        func_name: The name of the function.
-        args: The arguments of the function.
 
-    Returns:
-        Call | Segments: The type of the call.
-    """
-    if func_name == "url":
-        if len(args) == 1:
-            if isinstance(args[0], String):
-                return UrlLiteral(func_name, args)
-            elif isinstance(args[0], (Xpath, ContextItem)):
-                return UrlQuery(func_name, args)
-            else:
-                raise ValueError(f"Unknown argument type: {type(args[0])}")
-        elif len(args) == 2:
-            arg0, arg1 = args
-            if isinstance(arg0, String) and isinstance(arg1, Xpath):
-                # Example: url('...', follow=//a/@href)
-                return UrlCrawl(func_name, args)
-            elif isinstance(arg0, String) and isinstance(arg1, Integer):
-                # Example: url('...', depth=2)
-                return UrlLiteral(func_name, args)
-            elif isinstance(arg0, UrlLiteral) and isinstance(arg1, Xpath):
-                args.append(UrlQuery('url', [ContextItem()]))
-                return Segments(args)
-            elif isinstance(arg0, (Segments, list)) and isinstance(arg1, Xpath):
-                segs = arg0
-                segs.append(arg1)
-                return Segments(segs)
-            else:
-                raise ValueError(f"Unknown arguments: {args}")
-        elif len(args) == 3:
-            arg0, arg1, arg2 = args
-            if (isinstance(arg0, String) and (
-                (isinstance(arg1, Xpath) and isinstance(arg2, Integer)) or
-                (isinstance(arg1, Integer) and isinstance(arg2, Xpath))
-            )):
-                # Example: url('...', follow=//a/@href, depth=2)
-                # Example: url('...', depth=2, follow=//a/@href)
-                return UrlCrawl(func_name, args)
-            else:
-                raise ValueError(f"Unknown arguments: {args}")
-        else:
-            raise ValueError(f"Unknown arguments: {args}")
-    elif func_name == "/url" or func_name == "//url":
-        if len(args) == 1:
-            if isinstance(args[0], (Xpath, ContextItem)):
-                return UrlQuery(func_name, args)
-            else:
-                raise ValueError(f"Unknown argument type: {type(args[0])}")
-        else:
-            raise ValueError(f"Unknown arguments: {args}")
-    elif func_name == "///url":
-        if len(args) == 1:
-            if isinstance(args[0], (Xpath, ContextItem)):
-                return UrlCrawl(func_name, args)
-            else:
-                raise ValueError(f"Unknown argument type: {type(args[0])}")
-        else:
-            raise ValueError(f"Unknown arguments: {args}")
-    else:
+def _specify_call_types(func_name: str, args: list) -> Call | Segments:
+    """Choose the URL operation from its spelling and arguments."""
+    if func_name not in ("url", "/url", "//url", "///url"):
         return Call(func_name, args)
+
+    match func_name, args:
+        case "url", [String()] | [String(), Integer()]:
+            return UrlLiteral(func_name, args)
+        case "url", (
+            [String(), Xpath()]
+            | [String(), Xpath(), Integer()]
+            | [String(), Integer(), Xpath()]
+        ):
+            return UrlCrawl(func_name, args)
+        case "///url", [Xpath()]:
+            return UrlCrawl(func_name, args)
+        case _, [Xpath()]:
+            return UrlQuery(func_name, args)
+        case "url", [UrlLiteral(), Xpath()]:
+            return Segments([*args, UrlQuery("url", [ContextItem()])])
+        case "url", [list() as segments, Xpath() as xpath]:
+            return Segments([*segments, xpath])
+        case _, [arg]:
+            raise ValueError(f"Unknown argument type: {type(arg)}")
+        case _:
+            raise ValueError(f"Unknown arguments: {args}")
 
 
 def find_wxpath_boundary(tokens: list[Token]) -> tuple[int, int] | None:
@@ -753,28 +608,17 @@ def parse(src):
     
     boundary = find_wxpath_boundary(tokens)
     
-    # If no wxpath at all, return as pure xpath
     if boundary is None:
-        # Check if there's any WXPATH token
-        has_wxpath = any(t.type == "WXPATH" for t in tokens)
-        if not has_wxpath:
+        if not any(t.type == "WXPATH" for t in tokens):
             return Xpath(src.strip())
-        # Has wxpath but no boundary operator - parse normally
-        parser = Parser(iter(tokens))
-        return parser.parse()
-    
-    op_pos, wxpath_pos = boundary
-    
-    # Use source positions to extract xpath string (preserves whitespace)
-    op_token = tokens[op_pos]
-    xpath_str = src[:op_token.start].strip()
-    
-    # Parse wxpath part (tokens after the operator)
-    wxpath_tokens = tokens[op_pos + 1:]  # includes EOF
-    parser = Parser(iter(wxpath_tokens))
-    wxpath_ast = parser.parse()
-    
-    return Binary(Xpath(xpath_str), op_token.value, wxpath_ast)
+        return Parser(tokens).parse()
+
+    # Slice the original XPath to preserve whitespace.
+    op_pos, _ = boundary
+    op = tokens[op_pos]
+    left = Xpath(src[:op.start].strip())
+    right = Parser(tokens[op_pos + 1:]).parse()
+    return Binary(left, op.value, right)
 
 
 def inline_depth(tree: Segments | Binary) -> int | None:
