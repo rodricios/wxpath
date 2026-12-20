@@ -1,5 +1,11 @@
 ## Unreleased
 
+## 0.9.0
+- Add query, stream and astream for expressions and reusable plans.
+- Expose the wxpath.compiler extension API and offline plan inspection with --explain.
+- Select Playwright automatically for click pagination in the new helpers and CLI.
+- Close synchronous streams deterministically and share inline depth resolution.
+
 ## 0.8.0
 - Add optional limits on requests, rows, time, pending work, body size and hosts.
 - Expose per-run statistics and stop reasons. Bound the worker response queue.
