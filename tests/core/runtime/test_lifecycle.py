@@ -17,6 +17,9 @@ async def site():
 
     async def handle(request: web.Request) -> web.Response:
         requests.append(request)
+        if request.path == '/utf8':
+            headline = '<a>News \u2013 \u201ctoday\u201d</a>'
+            return web.Response(text=headline, content_type='text/html')
         if request.path == '/redirect':
             raise web.HTTPFound('/')
         return web.Response(text='<li>alpha</li><li>beta</li>', content_type='text/html')
@@ -24,6 +27,7 @@ async def site():
     app = web.Application()
     app.router.add_get('/', handle)
     app.router.add_get('/redirect', handle)
+    app.router.add_get('/utf8', handle)
     runner = web.AppRunner(app)
     await runner.setup()
     try:
@@ -41,6 +45,14 @@ async def test_repeated_runs_fetch_again(site):
         rows = [row async for row in engine.run(f"url('{url}')//li/text()", 0)]
         assert rows == ['alpha', 'beta']
     assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_http_charset_reaches_xpath(site):
+    url, _ = site
+    engine = WXPathEngine(respect_robots=False)
+    rows = [row async for row in engine.run(f"url('{url}utf8')//a/text()", 0)]
+    assert rows == ['News \u2013 \u201ctoday\u201d']
 
 
 @pytest.mark.asyncio
