@@ -10,7 +10,7 @@ This script assumes you have gemma3 installed and your machine is capable of run
 token model.
 """
 import asyncio
-import datetime
+import datetime as dt
 import threading
 from collections import deque
 from operator import itemgetter
@@ -127,7 +127,7 @@ async def continuous_crawl(buffer: RollingNewsBuffer):
 
                 pub_date = item.get('pubDate')
                 if not pub_date:
-                    pub_date = str(datetime.date.today())
+                    pub_date = str(dt.date.today())
 
                 text_content = ("Title: " + title + 
                                 "\nPublished: " + pub_date + "\n" + 
