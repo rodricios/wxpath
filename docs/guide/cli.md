@@ -12,6 +12,26 @@ wxpath "url('https://quotes.toscrape.com')//a/@href"
 
 Output is streamed as newline-delimited JSON (NDJSON).
 
+## Inspect a plan offline
+
+```bash
+wxpath --explain "url('https://example.org/')//wx:paginate(//li/text(),click=//a,pages=2)"
+```
+
+```text
+SEED      https://example.org/
+EXTRACT   //li/text()
+CLICK     //a
+PAGES     2
+DEPTH     1
+BACKEND   Playwright
+```
+
+The CLI checks syntax and shows traversal steps, effective depth and backend
+without fetching a page or starting Chromium. It cannot predict which links
+will exist. For actual click pagination, install `wxpath[playwright]` and run
+`python -m playwright install chromium`. The page limit includes the initial page.
+
 ## Bounded crawls
 
 ```bash
@@ -28,6 +48,7 @@ for accounting and limitations.
 
 | Option | Description | Default |
 |--------|-------------|---------|
+| `--explain` | Print the plan and exit without crawling | false |
 | `--depth <n>` | Maximum crawl depth | 1 |
 | `--verbose` | Enable verbose output | false |
 | `--debug` | Enable debug logging | false |

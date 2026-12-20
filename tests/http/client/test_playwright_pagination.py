@@ -9,7 +9,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
-from wxpath import CrawlLimits
+from wxpath import CrawlLimits, astream
 from wxpath.core.runtime.engine import WXPathEngine
 from wxpath.http.client.crawler import PlaywrightCrawler
 
@@ -121,3 +121,11 @@ async def test_browser_domain_filter_blocks_external_document(pages) -> None:
     assert first == 'one'
     assert error['status'] == 403
     assert error['url'] == 'http://localhost:45678/no'
+
+
+@pytest.mark.asyncio
+async def test_public_api_selects_browser_for_clicks(pages) -> None:
+    origin, paths = pages
+    expr = f"url('{origin}/one')//wx:paginate(//li/text(),click=//*[@id='next'],pages=2)"
+    assert await asyncio.wait_for(_collect(astream(expr)), timeout=30) == ['one', 'two']
+    assert paths[0] == '/robots.txt'

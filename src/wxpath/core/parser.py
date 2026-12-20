@@ -775,3 +775,13 @@ def parse(src):
     wxpath_ast = parser.parse()
     
     return Binary(Xpath(xpath_str), op_token.value, wxpath_ast)
+
+
+def inline_depth(tree: Segments | Binary) -> int | None:
+    """Find the depth supplied by the initial URL in a traversal."""
+    segments = tree.right if isinstance(tree, Binary) else tree
+    if isinstance(segments, list) and segments:
+        for arg in getattr(segments[0], 'args', ()):
+            if isinstance(arg, Depth):
+                return arg.value
+    return None

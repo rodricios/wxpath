@@ -21,7 +21,7 @@ from wxpath.core.models import (
     ProcessIntent,
 )
 from wxpath.core.ops import get_operator
-from wxpath.core.parser import Binary, Click, Depth, Pages, Paginate, Segment, Segments, Url, Xpath
+from wxpath.core.parser import Binary, Click, Pages, Paginate, Segment, Segments, Url, Xpath
 from wxpath.core.runtime.helpers import parse_html
 from wxpath.core.runtime.progress import ProgressBarInterface
 from wxpath.hooks.registry import FetchContext, get_hooks
@@ -176,26 +176,9 @@ class WXPathEngine(HookedEngineBase):
         self.strategy = strategy
 
     def _get_max_depth(self, bin_or_segs: Binary | Segments, max_depth: int) -> int:
-        """Get the maximum crawl depth for a given expression. Will find a Depth
-        argument at the beginning of the expression and return its value. Otherwise, returns the
-        max_depth value provided.
-        TODO: There has to be a better way to do this.
-        """
-        if isinstance(bin_or_segs, Binary):
-            if hasattr(bin_or_segs.left, 'func') == 'url': 
-                depth_arg = [arg for arg in bin_or_segs.left.args if isinstance(arg, Depth)][0]
-                return int(depth_arg.value)
-            elif hasattr(bin_or_segs.right, 'func') == 'url':
-                depth_arg = [arg for arg in bin_or_segs.right.args if isinstance(arg, Depth)][0]
-                return int(depth_arg.value)
-        elif isinstance(bin_or_segs, Segments) and len(bin_or_segs) > 0:
-            first_seg = bin_or_segs[0]
-            # Only Url-like nodes have args; Xpath nodes don't
-            if hasattr(first_seg, 'args'):
-                depth_arg = [arg for arg in first_seg.args if isinstance(arg, Depth)]
-                if depth_arg:
-                    return int(depth_arg[0].value)
-        return max_depth
+        """Use an explicit seed depth when present, including zero."""
+        depth = parser.inline_depth(bin_or_segs)
+        return max_depth if depth is None else int(depth)
 
     async def run(
         self,
@@ -648,7 +631,7 @@ def _safe_iterator(iterable: Iterable[Any]) -> Iterator[Any]:
             }
 
 
-def wxpath_async(path_expr: str,
+def wxpath_async(path_expr: str | Segments | Binary,
                  max_depth: int,
                  progress: bool = False,
                  engine: WXPathEngine | None = None,
@@ -662,7 +645,7 @@ def wxpath_async(path_expr: str,
 
 ##### ASYNC IN SYNC #####
 def wxpath_async_blocking_iter(
-    path_expr: str,
+    path_expr: str | Segments | Binary,
     max_depth: int = 1,
     progress: bool = False,
     engine: WXPathEngine | None = None,
@@ -699,9 +682,12 @@ def wxpath_async_blocking_iter(
             except StopAsyncIteration:
                 break
     finally:
-        loop.run_until_complete(loop.shutdown_asyncgens())
-        loop.close()
-        asyncio.set_event_loop(None)
+        try:
+            loop.run_until_complete(agen.aclose())
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
 
 
 def wxpath_async_blocking(
