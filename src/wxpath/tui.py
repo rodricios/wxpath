@@ -23,6 +23,7 @@ import importlib
 import json
 import sys
 import traceback
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncGenerator, Iterable
@@ -1365,7 +1366,8 @@ class WXPathTUI(App):
 
         except asyncio.CancelledError:
             # Keep partial results; append status without clearing the panel
-            panel = self.query_one("#output-panel", OutputPanel)
+            if not panel.is_mounted:
+                raise
             if count > 0:
                 panel.append(f"[yellow]Crawl cancelled - {count} partial result(s) shown.[/yellow]")
             else:
@@ -1397,7 +1399,8 @@ class WXPathTUI(App):
             return
         finally:
             if show_progress:
-                self._progress_bar_container().display = False
+                with suppress(NoMatches, ScreenStackError):
+                    self._progress_bar_container().display = False
             self._executing = False
             self._debug(f"Processed {count} results.")
         

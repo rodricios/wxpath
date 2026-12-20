@@ -1,5 +1,10 @@
 ## Unreleased
 
+## 0.7.2
+- Propagate submission failures immediately and release workers on cancellation.
+- Enforce single-fetch timeouts and close browser contexts when navigation fails.
+- Avoid accessing detached output panels during TUI shutdown.
+
 ## 0.7.1
 - Check robots.txt before clicking through to another browser document.
 - Forward HTTP headers, proxy settings and TLS verification options.
