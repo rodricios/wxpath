@@ -67,7 +67,13 @@ crawler = Crawler(
 )
 ```
 
-MORE TO COME!
+The HTTP crawler keeps the response body as bytes for size checks and
+`post_fetch` hooks. When parsing those bytes, wxpath honors the charset in
+`Content-Type`. A Unicode byte order mark takes precedence. If the charset
+is missing or unsupported, the HTML parser can use a `<meta charset>` tag.
+
+Browser snapshots and hook results that are already strings skip charset
+handling. FlareSolverr returns its rendered HTML as a string.
 
 ### PlaywrightCrawler
 

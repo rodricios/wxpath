@@ -878,7 +878,7 @@ class FlareSolverrCrawler(Crawler):
                 return Response(
                     request=req,
                     status=solution.get("status", 200),
-                    body=solution.get("response", "").encode('utf-8'),
+                    body=solution.get("response", ""),
                     headers=solution.get("headers", {}),
                     request_start=start,
                     response_end=time.monotonic(),
