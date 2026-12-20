@@ -1,5 +1,12 @@
 ## Unreleased
 
+## 0.9.1
+- Report failed XPath and operator calls with the page URL when `yield_errors=True`.
+  Count each failure once and keep the result budget for data.
+- Follow links returned by `distinct-values()`, `data()` and `xs:anyURI()`.
+  Treat a single URL string as one link and skip empty links.
+- Simplify URL parsing and crawl scheduling, and reuse the WSQL executor in the TUI.
+
 ## 0.9.0
 - Add query, stream and astream for expressions and reusable plans.
 - Expose the wxpath.compiler extension API and offline plan inspection with --explain.
