@@ -1,5 +1,10 @@
 ## Unreleased
 
+## 0.9.2
+- Honor the HTTP charset when parsing HTML so UTF-8 punctuation survives extraction.
+- Preserve decoded text and response metadata on pages with trailing comments.
+- Return rendered FlareSolverr HTML as text to avoid decoding it twice.
+
 ## 0.9.1
 - Report failed XPath and operator calls with the page URL when `yield_errors=True`.
   Count each failure once and keep the result budget for data.
