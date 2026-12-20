@@ -1,4 +1,5 @@
 import asyncio
+from collections import defaultdict
 from socket import gaierror
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -7,6 +8,7 @@ import pytest
 
 from wxpath.http.client.crawler import Crawler, PlaywrightCrawler
 from wxpath.http.client.request import Request
+from wxpath.http.policy.retry import RetryPolicy
 
 # ------------------------
 # Fake HTTP primitives
@@ -604,3 +606,22 @@ async def test_playwright_fetch_one_falls_back_to_load_when_networkidle_times_ou
 
     assert response.status == 200
     assert page.wait_calls == ["networkidle", "load"]
+
+
+@pytest.mark.parametrize('backend', [Crawler, PlaywrightCrawler])
+def test_crawler_options_are_shared_across_backends(backend):
+    retries = RetryPolicy(max_retries=1)
+    crawler = backend(
+        proxies=defaultdict(lambda: 'http://proxy.test'),
+        retry_policy=retries,
+        respect_robots=False,
+        auto_throttle_start_delay=0,
+        auto_throttle_target_concurrency=3,
+        auto_throttle_max_delay=8,
+    )
+    assert crawler._proxy_for('https://example.org/') == 'http://proxy.test'
+    assert crawler.retry_policy is retries
+    assert crawler.respect_robots is False
+    assert crawler.throttler.start_delay == 0
+    assert crawler.throttler.target_concurrency == 3
+    assert crawler.throttler.max_delay == 8
