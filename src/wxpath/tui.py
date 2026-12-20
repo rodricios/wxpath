@@ -357,25 +357,9 @@ class ExportScreen(ModalScreen):
 
 
 class OutputPanel(Vertical, can_focus=True):
-    """Display panel for expression results.
-    
-    A reactive Static widget that displays formatted output from wxpath
-    expression execution. Supports multiple output formats including plain
-    text, HTML elements, and table views.
-    
-    Attributes:
-        output_text: Reactive string that triggers display updates
-    """
-    
-    # output_text: reactive[str] = reactive("Waiting for expression...")
-    
+    """Display streamed results and status messages."""
+
     def __init__(self, *args, **kwargs):
-        """Initialize the output panel.
-        
-        Args:
-            *args: Positional arguments passed to Static
-            **kwargs: Keyword arguments passed to Static
-        """
         super().__init__(*args, **kwargs)
         self.border_title = "Output"
     
@@ -384,15 +368,6 @@ class OutputPanel(Vertical, can_focus=True):
 
     def append(self, renderable) -> None:
         self.mount(Static(renderable))
-        # self.scroll_end(animate=False)
-
-    # def watch_output_text(self, new_text: str) -> None:
-    #     """Update display when output changes.
-        
-    #     Args:
-    #         new_text: New text content to display
-    #     """
-    #     self.update(new_text)
 
 
 class DebugPanel(VerticalScroll, can_focus=False):
@@ -402,11 +377,6 @@ class DebugPanel(VerticalScroll, can_focus=False):
     messages. Intended for lightweight, append-only logging during
     interactive sessions.
     """
-    
-    def __init__(self, *args, **kwargs):
-        """Initialize the debug panel."""
-        super().__init__(*args, **kwargs)
-        # self.border_title = "Debug"
     
     def clear(self) -> None:
         """Clear all debug messages."""
@@ -782,10 +752,7 @@ class WXPathTUI(App):
                 yield OutputPanel(id="output-panel")
                 with Container(id="progress-bar-container"):
                     yield ProgressBar(id="progress-bar", show_eta=True)
-                # with OutputPanel(id="output-panel"):
 
-                # yield Button("Export (Ctrl+E)", id="export_button")
-            
                 with Container(id="debug-container"):
                     yield Static("Debug", id="debug-header", classes="panel-header")
                     yield DebugPanel(id="debug-panel")
@@ -1276,38 +1243,21 @@ class WXPathTUI(App):
         return row
 
     @work(exclusive=True)
-    async def collect_results(self, expression: Any, mode: str = "wxpath") -> None:
+    async def collect_results(
+        self, expression: Any, mode: str = "wxpath", *, executor: Any = None
+    ) -> None:
         """Collect results from the expression."""
         count = 0
         show_progress = self.progress_bar_enabled
+        column_keys: list[str] | None = None
+        data_table = None
         try:
-            # Wrap the async iteration with timeout (60s for larger result sets)
-
-            # Streaming approach
             panel = self.query_one("#output-panel", OutputPanel)
-            panel.clear()
-
-            crawler = self._create_crawler()
-            engine = WXPathEngine(crawler=crawler, yield_errors=True)
-            
-            # Create progress adapter if enabled (engine will drive the bar)
-            progress_adapter: ProgressBarInterface | None = None
-            if show_progress and mode != "wsql":
-                self._progress_bar_container().display = True
-                self._progress_bar().update(progress=0, total=None)
-                progress_adapter = TextualProgressAdapter(
-                    lambda: self._progress_bar(),
-                    initial_total=0,
-                )
-                self._debug("Progress bar shown (engine-driven)")
-
-            # data_table = None
             data_table = DataTable(show_header=True, zebra_stripes=True)
+            panel.clear()
             data_table.styles.height = "1fr"
             data_table.styles.width = "100%"
             panel.mount(data_table)
-            columns_initialized = False
-            column_keys: list[str] = []
 
             result_stream: AsyncGenerator[Any, None]
             if mode == "wsql":
@@ -1315,18 +1265,22 @@ class WXPathTUI(App):
                     self._debug(
                         "WSQLExecutor drives execution DAG; TUI progress bar is disabled for WSQL mode." # noqa: E501
                     )
-                executor = self._create_wsql_executor()
+                if executor is None:
+                    executor = self._create_wsql_executor()
                 result_stream = executor.execute(
                     expression,
                     progress=False,
                     yield_errors=True,
                 )
             else:
-                result_stream = engine.run(
-                    expression,
-                    max_depth=1,
-                    progress=progress_adapter if progress_adapter is not None else False,
-                )
+                engine = WXPathEngine(crawler=self._create_crawler(), yield_errors=True)
+                progress: ProgressBarInterface | bool = False
+                if show_progress:
+                    self._progress_bar_container().display = True
+                    self._progress_bar().update(progress=0, total=None)
+                    progress = TextualProgressAdapter(self._progress_bar, initial_total=0)
+                    self._debug("Progress bar shown (engine-driven)")
+                result_stream = engine.run(expression, max_depth=1, progress=progress)
 
             async for result in result_stream:
                 if isinstance(result, dict) and result.get("__type__") == "error":
@@ -1340,28 +1294,15 @@ class WXPathTUI(App):
                     result = result.value
 
                 if isinstance(result, XPathMap):
-                    # result = dict(result.items())
                     result = result._map
 
-                if not columns_initialized:
-                    self._debug("Initializing table columns")
-                    if isinstance(result, dict):
-                        column_keys = list(result.keys())
-                        for key in column_keys:
-                            data_table.add_column(str(key), key=key)
-                        columns_initialized = True
-                    else:
-                        data_table.add_column("value", key="value")
-                        column_keys = ["value"]
-                        columns_initialized = True
+                if column_keys is None:
+                    column_keys = list(result) if isinstance(result, dict) else ["value"]
+                    for key in column_keys:
+                        data_table.add_column(str(key), key=key)
                     self._debug(f"Initializing table columns: {column_keys}")
 
-                # Format row using existing logic
-                if isinstance(result, dict):
-                    row = self._prep_row(result, column_keys)
-                else:
-                    row = [result]
-                # Add row with unique key for efficient updates
+                row = self._prep_row(result, column_keys) if isinstance(result, dict) else [result]
                 data_table.add_row(*row, key=str(count))
 
         except asyncio.CancelledError:
@@ -1375,28 +1316,24 @@ class WXPathTUI(App):
             self._debug("Crawl cancelled by user.")
             raise
         except asyncio.TimeoutError:
-            if count > 0:
-                pass
-            else:
+            if not count:
                 self._update_output(
                     "[yellow]Timeout after 60s - no results returned[/yellow]\n"
                     "The site may be slow or unresponsive."
                 )
-            self._executing = False
-            return
         except Exception as e:
             # Log full stack trace to debug panel
             self._debug(traceback.format_exc())
+            if data_table is None:
+                return
             # Append error as next row of table (do not clear output panel)
             err_msg = f"Execution Error: {type(e).__name__}: {e}"
-            if columns_initialized and column_keys:
+            if column_keys:
                 row = [err_msg] + [""] * (len(column_keys) - 1)
                 data_table.add_row(*row, key=f"error-{count}")
             else:
                 data_table.add_column("error", key="error")
                 data_table.add_row(err_msg, key="error-0")
-            self._executing = False
-            return
         finally:
             if show_progress:
                 with suppress(NoMatches, ScreenStackError):
@@ -1424,11 +1361,13 @@ class WXPathTUI(App):
 
         try:
             if mode == "wsql":
-                self._create_wsql_executor()
+                executor = self._create_wsql_executor()
                 self._update_output(
                     "[cyan]Executing WSQL via WSQLExecutor (DAG orchestration + transpilation)...[/cyan]" # noqa: E501
                 )
-                self._crawl_worker = self.collect_results(expression, mode="wsql")
+                self._crawl_worker = self.collect_results(
+                    expression, mode="wsql", executor=executor
+                )
             else:
                 # Validate expression first
                 if not self._validate_expression(expression):
@@ -1443,9 +1382,6 @@ class WXPathTUI(App):
         except SyntaxError as e:
             self._update_output(f"[yellow]Waiting - Syntax Error:[/yellow] {e}")
             self._executing = False
-        # except ValueError as e:
-        #     self._update_output(f"[yellow]Waiting - Validation Error:[/yellow] {e}")
-        #     self._executing = False
         except Exception as e:
             self._update_output(f"[red]Error:[/red] {type(e).__name__}: {e}")
             self._executing = False
@@ -1470,33 +1406,16 @@ class WXPathTUI(App):
         Returns:
             True if expression appears complete, False otherwise
         """
-        # Check for balanced parentheses
-        paren_count = expression.count('(') - expression.count(')')
-        if paren_count != 0:
-            return False
-        
-        # Check for balanced braces
-        brace_count = expression.count('{') - expression.count('}')
-        if brace_count != 0:
-            return False
-        
-        # Check for balanced brackets
-        bracket_count = expression.count('[') - expression.count(']')
-        if bracket_count != 0:
-            return False
-        
-        # Check for unclosed quotes
-        # Simple check: even number of unescaped quotes
-        single_quotes = len([c for i, c in enumerate(expression) 
-                            if c == "'" and (i == 0 or expression[i-1] != '\\')])
-        double_quotes = len([c for i, c in enumerate(expression)
-                            if c == '"' and (i == 0 or expression[i-1] != '\\')])
-        
-        if single_quotes % 2 != 0 or double_quotes % 2 != 0:
-            return False
-        
+        for opening, closing in ("()", "{}", "[]"):
+            if expression.count(opening) != expression.count(closing):
+                return False
+
+        for quote in ("'", '"'):
+            count = expression.count(quote) - expression.count("\\" + quote)
+            if count % 2:
+                return False
         return True
-    
+
     def action_clear(self) -> None:
         """Clear the output panel."""
         self._update_output("Waiting for expression...")
@@ -1520,48 +1439,26 @@ class WXPathTUI(App):
             PlaywrightCrawler,
         )
 
-        conc = self.tui_settings.get("concurrency", 16)
-        ph = self.tui_settings.get("per_host", 8)
-        robots = self.tui_settings.get("respect_robots", True)
-        verify_ssl = self.tui_settings.get("verify_ssl", True)
-        headers = dict(self.custom_headers) if self.custom_headers else None
-        crawler_type = (self.tui_settings.get("crawler_type") or "aiohttp").strip().lower()
-        playwright_stealth = bool(self.tui_settings.get("playwright_stealth", False))
-        flaresolverr_url = str(
-            self.tui_settings.get("flaresolverr_url") or "http://localhost:8191/v1"
-        ).strip()
-
-        # log the crawler type
+        settings = self.tui_settings
+        options = dict(
+            concurrency=settings.get("concurrency", 16),
+            per_host=settings.get("per_host", 8),
+            respect_robots=settings.get("respect_robots", True),
+            verify_ssl=settings.get("verify_ssl", True),
+            headers=dict(self.custom_headers) if self.custom_headers else None,
+        )
+        crawler_type = (settings.get("crawler_type") or "aiohttp").strip().lower()
         self._debug(f"Creating crawler: {crawler_type}")
         if crawler_type == "playwright":
-            return PlaywrightCrawler(
-                stealth=playwright_stealth,
-                concurrency=conc,
-                per_host=ph,
-                respect_robots=robots,
-                verify_ssl=verify_ssl,
-                headers=headers,
-            )
+            return PlaywrightCrawler(stealth=bool(settings.get("playwright_stealth")), **options)
         if crawler_type == "flaresolverr":
+            url = str(settings.get("flaresolverr_url") or "").strip()
             return FlareSolverrCrawler(
-                flaresolverr_url=flaresolverr_url or "http://localhost:8191/v1",
-                concurrency=conc,
-                per_host=ph,
-                respect_robots=robots,
-                verify_ssl=verify_ssl,
-                headers=headers,
+                flaresolverr_url=url or "http://localhost:8191/v1", **options
             )
-        return Crawler(
-            concurrency=conc,
-            per_host=ph,
-            respect_robots=robots,
-            verify_ssl=verify_ssl,
-            headers=headers,
-        )
+        return Crawler(**options)
 
-    def _create_wsql_executor(
-        self,
-    ) -> Any:
+    def _create_wsql_executor(self) -> Any:
         """Create a configured ``WSQLExecutor`` from installed WSQL runtime APIs."""
         if not self.wsql_enabled:
             raise RuntimeError(
@@ -1617,20 +1514,10 @@ class WXPathTUI(App):
 
     def _update_output(self, content: str | RenderableType) -> None:
         """Update the output panel with new content."""
-        # output_panel = self.query_one("#output-panel", OutputPanel)
-        
-        # if isinstance(content, str):
-        #     output_panel.update(content)
-        # else:
-        #     output_panel.update(content)
         panel = self.query_one("#output-panel", OutputPanel)
-        panel.remove_children()
+        panel.clear()
+        panel.append(content)
 
-        if isinstance(content, str):
-            panel.mount(Static(content))
-        else:
-            panel.mount(Static(content))
-    
     def action_clear_debug(self) -> None:
         """Clear the debug panel."""
         panel = self.query_one("#debug-panel", DebugPanel)

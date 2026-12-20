@@ -181,34 +181,20 @@ def _validate_value(key: str, value: Any, schema: list[dict[str, Any]]) -> Any:
             return value.strip().lower() in ("1", "true", "yes", "on")
         return bool(value)
     if t == "headers":
-        if isinstance(value, dict):
-            out = {}
-            for k, v in value.items():
-                if not isinstance(k, str) or not isinstance(v, str):
-                    raise ValueError(
-                        f"{key}: header keys and values must be strings"
-                    ) from None
-                out[k] = v
-            return out
         if isinstance(value, str):
-            text = value.strip()
-            if not text:
-                return {}
             try:
-                parsed = json.loads(text)
+                value = json.loads(value.strip() or "{}")
             except json.JSONDecodeError as e:
                 raise ValueError(f"{key}: invalid JSON: {e}") from None
-            if not isinstance(parsed, dict):
-                raise ValueError(f"{key}: headers must be a JSON object") from None
-            for k, v in parsed.items():
-                if not isinstance(k, str) or not isinstance(v, str):
-                    raise ValueError(
-                        f"{key}: header keys and values must be strings"
-                    ) from None
-            return parsed
-        raise ValueError(
-            f"{key}: expected dict or JSON string, got {type(value).__name__}"
-        ) from None
+            if not isinstance(value, dict):
+                raise ValueError(f"{key}: headers must be a JSON object")
+        elif not isinstance(value, dict):
+            raise ValueError(f"{key}: expected dict or JSON string, got {type(value).__name__}")
+
+        for name, header in value.items():
+            if not isinstance(name, str) or not isinstance(header, str):
+                raise ValueError(f"{key}: header keys and values must be strings")
+        return dict(value)
     if t == "str":
         if value is None:
             return ""
@@ -250,9 +236,5 @@ def load_tui_settings() -> dict[str, Any]:
 def save_tui_settings(settings: dict[str, Any]) -> None:
     """Save TUI settings to the config file. Only schema keys are written."""
     path = get_tui_settings_path()
-    schema_keys = {s["key"] for s in TUISettingsSchema}
-    to_write = {k: v for k, v in settings.items() if k in schema_keys}
-    for key in schema_keys:
-        if key not in to_write:
-            to_write[key] = _defaults_from_schema()[key]
+    to_write = {key: settings.get(key, value) for key, value in _defaults_from_schema().items()}
     path.write_text(json.dumps(to_write, indent=2), encoding="utf-8")

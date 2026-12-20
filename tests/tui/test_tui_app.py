@@ -513,6 +513,28 @@ class TestWXPathTUIInitialization:
 class TestWSQLIntegration:
     """Test optional WSQL integration behavior."""
 
+    @pytest.mark.asyncio
+    async def test_wsql_run_creates_one_executor_and_no_wxpath_crawler(self):
+        async def execute(expression, **kwargs):
+            yield {"name": "first", "price": 3}
+            yield {"price": 4, "name": "second"}
+
+        async with run_tui_app() as (app, pilot):
+            app._active_editor_mode = lambda: "wsql"
+            app._active_editor = lambda: SimpleNamespace(text="SELECT //h1 FROM example.org")
+            app._create_wsql_executor = MagicMock(return_value=SimpleNamespace(execute=execute))
+            app._create_crawler = MagicMock()
+            await app.action_execute()
+            await app._crawl_worker.wait()
+            await pilot.pause()
+
+            app._create_wsql_executor.assert_called_once_with()
+            app._create_crawler.assert_not_called()
+            table = app._get_output_data_table()
+            assert table.get_row_at(0) == ["first", "3"]
+            assert table.get_row_at(1) == ["second", "4"]
+            assert not app._executing
+
     def test_create_wsql_executor_requires_enabled_flag(self):
         """Test WSQL executor creation requires explicit enablement."""
         app = WXPathTUI()
